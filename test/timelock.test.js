@@ -1,0 +1,193 @@
+const { expect } = require("chai");
+const { ethers } = require("hardhat");
+
+const DAY = 86400;
+const HOUR = 3600;
+
+async function increaseTime(seconds) {
+  await ethers.provider.send("evm_increaseTime", [seconds]);
+  await ethers.provider.send("evm_mine", []);
+}
+
+describe("TrustlinedTimelockController", function () {
+  async function deploy({ configs = (target) => [] } = {}) {
+    const [deployer, proposer, executor, stranger] = await ethers.getSigners();
+
+    const engine = await (await ethers.getContractFactory("MockValidationEngine")).deploy();
+    await engine.waitForDeployment();
+    await (await engine.initialize(deployer.address)).wait();
+
+    // The target's admin is the timelock: predict its address (next deployment from deployer)
+    const nonce = await ethers.provider.getTransactionCount(deployer.address);
+    const timelockAddress = ethers.getCreateAddress({ from: deployer.address, nonce: nonce + 1 });
+    const target = await (await ethers.getContractFactory("TestTimelockTarget")).deploy(timelockAddress);
+    await target.waitForDeployment();
+
+    const timelock = await (await ethers.getContractFactory("TrustlinedTimelockController")).deploy(
+      HOUR, // floor
+      2 * DAY, // default
+      [proposer.address],
+      [executor.address],
+      ethers.ZeroAddress,
+      configs(await target.getAddress()),
+      ethers.ZeroAddress,
+      await engine.getAddress(), // shares the engine: deployed by its admin
+      ethers.ZeroAddress
+    );
+    await timelock.waitForDeployment();
+    expect(await timelock.getAddress()).to.equal(timelockAddress);
+
+    return { deployer, proposer, executor, stranger, engine, target, timelock };
+  }
+
+  const unpauseConfig = (target) => [
+    { target, selector: ethers.id("unpause()").slice(0, 10), delay: HOUR, trustlineRequired: false },
+  ];
+
+  function op(target, data, delay, salt = ethers.ZeroHash) {
+    return [target, 0, data, ethers.ZeroHash, salt, delay];
+  }
+
+  it("needs a Trustline proof and the default delay for an unconfigured operation", async function () {
+    const { proposer, executor, engine, target, timelock } = await deploy();
+    const data = target.interface.encodeFunctionData("setValue", [42]);
+    const t = await target.getAddress();
+
+    expect(await timelock.getOperationRequirements(t, data)).to.deep.equal([BigInt(2 * DAY), true]);
+    await expect(timelock.connect(proposer).schedule(...op(t, data, DAY))).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockDelayTooShort"
+    );
+
+    await (await engine.setShouldPass(false)).wait();
+    await expect(timelock.connect(proposer).schedule(...op(t, data, 2 * DAY))).to.be.revertedWith("Not compliant");
+
+    await (await engine.setShouldPass(true)).wait();
+    await (await timelock.connect(proposer).schedule(...op(t, data, 2 * DAY))).wait();
+    await increaseTime(2 * DAY);
+    await (await timelock.connect(executor).execute(...op(t, data, 2 * DAY).slice(0, 5))).wait();
+    expect(await target.value()).to.equal(42n);
+  });
+
+  it("schedules a configured operation without Trustline, with its own delay", async function () {
+    const { proposer, executor, engine, target, timelock } = await deploy({ configs: unpauseConfig });
+    const data = target.interface.encodeFunctionData("unpause");
+    const t = await target.getAddress();
+
+    // Works while the engine rejects everything (e.g. paused)
+    await (await engine.setShouldPass(false)).wait();
+    expect(await timelock.getOperationRequirements(t, data)).to.deep.equal([BigInt(HOUR), false]);
+    await (await timelock.connect(proposer).schedule(...op(t, data, HOUR))).wait();
+    await increaseTime(HOUR);
+    await (await timelock.connect(executor).execute(...op(t, data, HOUR).slice(0, 5))).wait();
+    expect(await target.paused()).to.equal(false);
+  });
+
+  it("takes the longest delay of a batch and requires Trustline if any call does", async function () {
+    const { proposer, engine, target, timelock } = await deploy({ configs: unpauseConfig });
+    const t = await target.getAddress();
+    const unpause = target.interface.encodeFunctionData("unpause");
+    const setValue = target.interface.encodeFunctionData("setValue", [1]);
+
+    await (await engine.setShouldPass(false)).wait();
+    await expect(
+      timelock.connect(proposer).scheduleBatch([t, t], [0, 0], [unpause, setValue], ethers.ZeroHash, ethers.ZeroHash, 2 * DAY)
+    ).to.be.revertedWith("Not compliant");
+    await (await engine.setShouldPass(true)).wait();
+    await expect(
+      timelock.connect(proposer).scheduleBatch([t, t], [0, 0], [unpause, setValue], ethers.ZeroHash, ethers.ZeroHash, HOUR)
+    ).to.be.revertedWithCustomError(timelock, "TimelockDelayTooShort");
+    await (
+      await timelock
+        .connect(proposer)
+        .scheduleBatch([t, t], [0, 0], [unpause, setValue], ethers.ZeroHash, ethers.ZeroHash, 2 * DAY)
+    ).wait();
+  });
+
+  it("always requires Trustline and the default delay on itself, and cannot be configured for itself", async function () {
+    const { proposer, engine, timelock } = await deploy();
+    const self = await timelock.getAddress();
+    const data = timelock.interface.encodeFunctionData("setDefaultDelay", [DAY]);
+
+    expect(await timelock.getOperationRequirements(self, data)).to.deep.equal([BigInt(2 * DAY), true]);
+    await (await engine.setShouldPass(false)).wait();
+    await expect(timelock.connect(proposer).schedule(...op(self, data, 2 * DAY))).to.be.revertedWith("Not compliant");
+
+    const [deployer] = await ethers.getSigners();
+    const factory = await ethers.getContractFactory("TrustlinedTimelockController");
+    const nonce = await ethers.provider.getTransactionCount(deployer.address);
+    const predicted = ethers.getCreateAddress({ from: deployer.address, nonce });
+    await expect(
+      factory.deploy(HOUR, DAY, [], [], ethers.ZeroAddress,
+        [{ target: predicted, selector: "0x12345678", delay: 0, trustlineRequired: false }],
+        ethers.ZeroAddress, await engine.getAddress(), ethers.ZeroAddress)
+    ).to.be.revertedWithCustomError(timelock, "TimelockSelfOperationNotConfigurable");
+  });
+
+  it("needs the current delay of an operation to reconfigure it", async function () {
+    const { proposer, target, timelock } = await deploy({
+      configs: (t) => [{ target: t, selector: ethers.id("setValue(uint256)").slice(0, 10), delay: 7 * DAY, trustlineRequired: true }],
+    });
+    const self = await timelock.getAddress();
+    const t = await target.getAddress();
+    const lower = timelock.interface.encodeFunctionData("setOperationConfig", [t, ethers.id("setValue(uint256)").slice(0, 10), HOUR, false]);
+
+    expect(await timelock.getOperationRequirements(self, lower)).to.deep.equal([BigInt(7 * DAY), true]);
+    await expect(timelock.connect(proposer).schedule(...op(self, lower, 2 * DAY))).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockDelayTooShort"
+    );
+    await (await timelock.connect(proposer).schedule(...op(self, lower, 7 * DAY))).wait();
+  });
+
+  it("lets a proposer cancel without Trustline, and refuses other accounts", async function () {
+    const { proposer, stranger, engine, target, timelock } = await deploy();
+    const t = await target.getAddress();
+    const data = target.interface.encodeFunctionData("setValue", [7]);
+
+    await expect(timelock.connect(stranger).schedule(...op(t, data, 2 * DAY))).to.be.revertedWithCustomError(
+      timelock,
+      "AccessControlUnauthorizedAccount"
+    );
+    await (await timelock.connect(proposer).schedule(...op(t, data, 2 * DAY))).wait();
+    const id = await timelock.hashOperation(...op(t, data, 2 * DAY).slice(0, 5));
+
+    await (await engine.setShouldPass(false)).wait();
+    await (await timelock.connect(proposer).cancel(id)).wait();
+    expect(await timelock.isOperation(id)).to.equal(false);
+  });
+
+  it("refuses self-administration calls that do not come from the timelock", async function () {
+    const { stranger, target, timelock } = await deploy();
+    await expect(timelock.connect(stranger).setDefaultDelay(DAY)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockUnauthorizedSelfCall"
+    );
+    await expect(
+      timelock.connect(stranger).setOperationConfig(await target.getAddress(), "0x12345678", 0, false)
+    ).to.be.revertedWithCustomError(timelock, "TimelockUnauthorizedSelfCall");
+  });
+
+  it("makes every operation wait at least the floor, even when it is raised above the default", async function () {
+    const { proposer, executor, target, timelock } = await deploy({ configs: unpauseConfig });
+    const self = await timelock.getAddress();
+    const t = await target.getAddress();
+    const raise = timelock.interface.encodeFunctionData("updateDelay", [3 * DAY]);
+
+    await (await timelock.connect(proposer).schedule(...op(self, raise, 2 * DAY))).wait();
+    await increaseTime(2 * DAY);
+    await (await timelock.connect(executor).execute(...op(self, raise, 2 * DAY).slice(0, 5))).wait();
+    expect(await timelock.getMinDelay()).to.equal(BigInt(3 * DAY));
+
+    // Configured (1 hour), unconfigured (2 days) and self operations all wait 3 days now
+    const unpause = target.interface.encodeFunctionData("unpause");
+    const setValue = target.interface.encodeFunctionData("setValue", [1]);
+    expect(await timelock.getOperationRequirements(t, unpause)).to.deep.equal([BigInt(3 * DAY), false]);
+    expect(await timelock.getOperationRequirements(t, setValue)).to.deep.equal([BigInt(3 * DAY), true]);
+    expect((await timelock.getOperationRequirements(self, raise))[0]).to.equal(BigInt(3 * DAY));
+    await expect(timelock.connect(proposer).schedule(...op(t, unpause, HOUR))).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockDelayTooShort"
+    );
+  });
+});

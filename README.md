@@ -13,6 +13,7 @@ A Solidity SDK for protecting EVM-compatible smart contracts from unauthorized a
 - ✅ **Proxy Deployment** - Automatic Validation Engine proxy deployment
 - ✅ **Flexible Integration** - Use existing Validation Engine or deploy new instance
 - ✅ **Firewall intermediary** - Generic forward proxy to protect existing contracts with configurable access roles
+- ✅ **Trustline-protected timelock** - `TrustlinedTimelockController`: admin operations are scheduled with a Trustline proof, with a delay per operation
 
 ## Installation
 
@@ -160,6 +161,31 @@ contract MyDapp is Initializable, TrustlinedUpgradeable {
 // Not supported — facet code runs in the Diamond's storage, not the facet's layout
 contract MyFacet is Trustlined { ... }  // when used as an EIP-2535 delegatecall facet
 ```
+
+## Trustline-protected timelock
+
+`TrustlinedTimelockController` is OpenZeppelin's `TimelockController` with Trustline on proposals. Give it the admin roles of your protected contracts and of their Validation Engine: their admin functions then need no `requireTrustline()` of their own (a timelock or a multisig could not obtain a proof as `msg.sender`), Trustline checks the **proposer** when an operation is scheduled, and the proof covers the whole `schedule` call (target, calldata, delay). Proposers must therefore be accounts that can authenticate with Trustline (EOAs).
+
+Each operation, identified by its target contract and function selector, has a delay and a Trustline requirement:
+
+| Operation | Delay | Trustline proof to schedule |
+|---|---|---|
+| Not configured | `getDefaultDelay()` | required |
+| Configured (`setOperationConfig`) | its own delay, at least `getMinDelay()` | as configured |
+| On the timelock itself (roles, delays, configuration) | at least `getDefaultDelay()`, and at least the current delay of the operation being reconfigured | always required, not configurable |
+| `cancel` (proposers / cancellers), `execute` (executors) | — | never |
+
+A batch takes the longest delay of its calls and needs a proof if any call does. Initial configurations are passed to the constructor; afterwards they change only through the timelock.
+
+Recommended configuration for a Validation Engine whose admin is the timelock (the engine's own `pause()` stays outside the timelock and outside Trustline, held by `PAUSER_ROLE` so that it can act at once):
+
+| Engine operation | Delay | Trustline |
+|---|---|---|
+| `upgradeToAndCall`, `setValidationConfiguration`, `updateValidationRegistry`, `beginDefaultAdminTransfer`, `changeDefaultAdminDelay` | long (default) | yes |
+| `grantRole`, `revokeRole` | default | yes |
+| `unpause()` | short | **no**: while the engine is paused it rejects every proof, so resuming must not need one |
+
+Constructor: `(minDelay, defaultDelay, proposers, executors, admin, configs, logic, proxy, engineOwner)`. Pass `admin = address(0)` so that the timelock administers itself. To share the engine of the contracts it administers, pass it as `proxy` and deploy the timelock from the engine admin, together with those contracts and before the admin moves to the timelock (see [Using Existing Validation Engine Proxy](#using-existing-validation-engine-proxy)).
 
 ## API Reference
 

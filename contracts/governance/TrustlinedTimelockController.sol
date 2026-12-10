@@ -1,0 +1,222 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8;
+
+import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
+import {Trustlined} from "../Trustlined.sol";
+
+/// @title Trustline-protected timelock
+/// @author Trustline
+/// @notice OpenZeppelin `TimelockController` whose proposals need a Trustline proof, with a delay and a Trustline
+///         requirement configured per operation (target contract + function selector).
+/// @dev Meant to hold the admin roles of Trustline-protected contracts (and of their Validation Engine), so that
+///      their admin functions no longer call `requireTrustline()` themselves: Trustline checks the proposer when an
+///      operation is scheduled, and the proof covers the whole `schedule` calldata (target, value, data, delay...).
+///      Proposers are therefore accounts that can authenticate with Trustline (EOAs), not multisig contracts.
+/// @dev Delays:
+///      - `getMinDelay()` (OpenZeppelin) is the floor: no operation can be scheduled with a shorter delay.
+///      - `getDefaultDelay()` applies to every operation without a configuration, and to every operation on the
+///        timelock itself.
+///      - `setOperationConfig` sets a delay (at least the floor) and whether a Trustline proof is required for one
+///        function of one target, e.g. a short delay and no proof for `unpause()` on a Validation Engine.
+/// @dev Safety rules:
+///      - Operations on the timelock itself (roles, delays, configuration) always need a Trustline proof and at
+///        least the default delay; they cannot be configured.
+///      - Changing the configuration of an operation needs at least its current delay, so a delay can never be
+///        shortened faster than it runs.
+///      - `cancel` and `execute` never need a Trustline proof: cancelling only reduces risk, and the proof was
+///        checked at scheduling time.
+///      - Deploy it with `admin = address(0)`, so that the timelock administers itself.
+contract TrustlinedTimelockController is TimelockController, Trustlined {
+    /// @notice Delay and Trustline requirement of one operation (target + selector).
+    struct OperationConfig {
+        address target;
+        bytes4 selector;
+        uint256 delay;
+        bool trustlineRequired;
+    }
+
+    struct StoredConfig {
+        bool configured;
+        bool trustlineRequired;
+        uint256 delay;
+    }
+
+    uint256 private _defaultDelay;
+    mapping(address target => mapping(bytes4 selector => StoredConfig)) private _configs;
+
+    event DefaultDelayChange(uint256 oldDuration, uint256 newDuration);
+    event OperationConfigChange(address indexed target, bytes4 indexed selector, uint256 delay, bool trustlineRequired);
+    event OperationConfigCleared(address indexed target, bytes4 indexed selector);
+
+    error TimelockUnauthorizedSelfCall(address caller);
+    error TimelockInvalidDefaultDelay(uint256 defaultDelay, uint256 minDelay);
+    error TimelockSelfOperationNotConfigurable();
+    error TimelockDelayTooShort(uint256 delay, uint256 requiredDelay);
+
+    /// @param minDelay Floor for every operation (OpenZeppelin `minDelay`).
+    /// @param defaultDelay Delay of unconfigured operations and of operations on the timelock itself; at least `minDelay`.
+    /// @param proposers Accounts allowed to schedule (and cancel) operations; they must be able to authenticate with Trustline.
+    /// @param executors Accounts allowed to execute ready operations (`address(0)` lets anyone execute).
+    /// @param admin Optional external admin; should be `address(0)`.
+    /// @param configs Initial per-operation configurations (e.g. `unpause()` on the Validation Engine).
+    /// @param trustlineValidationEngineLogic See `Trustlined`.
+    /// @param trustlineValidationEngineProxy See `Trustlined`. To share the protected contracts' engine, pass it here
+    ///        and deploy the timelock from the engine admin, before the admin moves to this timelock.
+    /// @param trustlineValidationEngineOwner See `Trustlined`.
+    constructor(
+        uint256 minDelay,
+        uint256 defaultDelay,
+        address[] memory proposers,
+        address[] memory executors,
+        address admin,
+        OperationConfig[] memory configs,
+        address trustlineValidationEngineLogic,
+        address trustlineValidationEngineProxy,
+        address trustlineValidationEngineOwner
+    )
+        TimelockController(minDelay, proposers, executors, admin)
+        Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy, trustlineValidationEngineOwner)
+    {
+        if (defaultDelay < minDelay) revert TimelockInvalidDefaultDelay(defaultDelay, minDelay);
+        _defaultDelay = defaultDelay;
+        emit DefaultDelayChange(0, defaultDelay);
+        for (uint256 i = 0; i < configs.length; ++i) {
+            _setOperationConfig(configs[i].target, configs[i].selector, configs[i].delay, configs[i].trustlineRequired);
+        }
+    }
+
+    // ---------- Views ----------
+
+    /// @notice Delay of unconfigured operations and of operations on the timelock itself.
+    function getDefaultDelay() public view returns (uint256) {
+        return _defaultDelay;
+    }
+
+    /// @notice Configuration of `selector` on `target`; `configured` is false when the defaults apply.
+    function getOperationConfig(address target, bytes4 selector)
+        public
+        view
+        returns (bool configured, uint256 delay, bool trustlineRequired)
+    {
+        StoredConfig memory config = _configs[target][selector];
+        return (config.configured, config.delay, config.trustlineRequired);
+    }
+
+    /// @notice Minimum delay and Trustline requirement to schedule a call of `data` on `target`.
+    function getOperationRequirements(address target, bytes calldata data)
+        public
+        view
+        returns (uint256 delay, bool trustlineRequired)
+    {
+        bytes4 selector = _selector(data);
+        if (target == address(this)) {
+            delay = _defaultDelay;
+            // Reconfiguring an operation needs at least its current delay
+            if (selector == this.setOperationConfig.selector || selector == this.clearOperationConfig.selector) {
+                (address configTarget, bytes4 configSelector) = abi.decode(data[4:], (address, bytes4));
+                uint256 current = _delayOf(configTarget, configSelector);
+                if (current > delay) delay = current;
+            }
+            return (_atLeastMinDelay(delay), true);
+        }
+        StoredConfig memory config = _configs[target][selector];
+        if (!config.configured) return (_atLeastMinDelay(_defaultDelay), true);
+        return (_atLeastMinDelay(config.delay), config.trustlineRequired);
+    }
+
+    // ---------- Scheduling ----------
+
+    /// @inheritdoc TimelockController
+    /// @dev Also requires `delay` to cover the operation's delay, and a Trustline proof for the proposer unless the
+    ///      operation is configured without one.
+    function schedule(
+        address target,
+        uint256 value,
+        bytes calldata data,
+        bytes32 predecessor,
+        bytes32 salt,
+        uint256 delay
+    ) public virtual override {
+        (uint256 requiredDelay, bool trustlineRequired) = getOperationRequirements(target, data);
+        if (delay < requiredDelay) revert TimelockDelayTooShort(delay, requiredDelay);
+        if (trustlineRequired) requireTrustline();
+        super.schedule(target, value, data, predecessor, salt, delay);
+    }
+
+    /// @inheritdoc TimelockController
+    /// @dev The batch takes the longest delay of its calls, and needs a Trustline proof if any call does.
+    function scheduleBatch(
+        address[] calldata targets,
+        uint256[] calldata values,
+        bytes[] calldata payloads,
+        bytes32 predecessor,
+        bytes32 salt,
+        uint256 delay
+    ) public virtual override {
+        uint256 requiredDelay;
+        bool trustlineRequired;
+        for (uint256 i = 0; i < targets.length && i < payloads.length; ++i) {
+            (uint256 callDelay, bool callTrustline) = getOperationRequirements(targets[i], payloads[i]);
+            if (callDelay > requiredDelay) requiredDelay = callDelay;
+            trustlineRequired = trustlineRequired || callTrustline;
+        }
+        if (delay < requiredDelay) revert TimelockDelayTooShort(delay, requiredDelay);
+        if (trustlineRequired) requireTrustline();
+        super.scheduleBatch(targets, values, payloads, predecessor, salt, delay);
+    }
+
+    // ---------- Self-administration (through the timelock only) ----------
+
+    /// @notice Sets the delay and Trustline requirement of `selector` on `target`.
+    /// @dev Only through the timelock. Operations on the timelock itself cannot be configured.
+    function setOperationConfig(address target, bytes4 selector, uint256 delay, bool trustlineRequired) external {
+        _onlySelf();
+        _setOperationConfig(target, selector, delay, trustlineRequired);
+    }
+
+    /// @notice Puts `selector` on `target` back to the defaults (default delay, Trustline required).
+    /// @dev Only through the timelock.
+    function clearOperationConfig(address target, bytes4 selector) external {
+        _onlySelf();
+        delete _configs[target][selector];
+        emit OperationConfigCleared(target, selector);
+    }
+
+    /// @notice Sets the delay of unconfigured operations and of operations on the timelock itself.
+    /// @dev Only through the timelock; at least `getMinDelay()`.
+    function setDefaultDelay(uint256 newDelay) external {
+        _onlySelf();
+        if (newDelay < getMinDelay()) revert TimelockInvalidDefaultDelay(newDelay, getMinDelay());
+        emit DefaultDelayChange(_defaultDelay, newDelay);
+        _defaultDelay = newDelay;
+    }
+
+    // ---------- Internals ----------
+
+    function _setOperationConfig(address target, bytes4 selector, uint256 delay, bool trustlineRequired) private {
+        if (target == address(this)) revert TimelockSelfOperationNotConfigurable();
+        _configs[target][selector] = StoredConfig({configured: true, trustlineRequired: trustlineRequired, delay: delay});
+        emit OperationConfigChange(target, selector, delay, trustlineRequired);
+    }
+
+    function _delayOf(address target, bytes4 selector) private view returns (uint256) {
+        StoredConfig memory config = _configs[target][selector];
+        return config.configured ? config.delay : _defaultDelay;
+    }
+
+    /// @dev `getMinDelay()` (which `updateDelay` may raise) is the floor of every delay; OpenZeppelin also enforces it
+    ///      when scheduling.
+    function _atLeastMinDelay(uint256 delay) private view returns (uint256) {
+        uint256 floor = getMinDelay();
+        return delay < floor ? floor : delay;
+    }
+
+    function _onlySelf() private view {
+        if (msg.sender != address(this)) revert TimelockUnauthorizedSelfCall(msg.sender);
+    }
+
+    /// @dev Calls with less than 4 bytes of data (plain transfers, fallback) are keyed by selector 0.
+    function _selector(bytes calldata data) private pure returns (bytes4) {
+        return data.length < 4 ? bytes4(0) : bytes4(data[:4]);
+    }
+}
