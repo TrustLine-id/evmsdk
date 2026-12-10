@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** the admin of a newly deployed Validation Engine is now an explicit argument
+  instead of `msg.sender`:
+  - `Trustlined(logic, proxy)` becomes `Trustlined(logic, proxy, initialOwner)`;
+  - `__Trustlined_init(logic, proxy)` becomes `__Trustlined_init(logic, proxy, initialOwner)`
+    (same for `__Trustlined_init_unchained`);
+  - the examples take it too: `PaymentForwarder(logic, proxy, initialOwner)`, and
+    `TrustlineFirewall` uses its `initialOwner` as the engine admin.
+
+  `initialOwner` cannot be zero (`Invalid initial owner`) and is ignored when an existing engine
+  is reused. **Migration:** pass the account that was deploying the contract to keep the previous
+  behaviour. Reason: deployed through a factory (CREATE2 deployer, CreateX, `new C{salt: ...}()`
+  in a Foundry script), the factory was `msg.sender` and became an engine admin nobody controls.
+
+### Documentation
+
+- Reusing an existing engine still requires `msg.sender` to be its admin. Once the admin is a
+  timelock, which cannot deploy contracts, no new contract can reuse it: contracts sharing an
+  engine (e.g. a vault and its adapters) are deployed together, before the admin moves to the
+  timelock.
+
 ## [1.1.0] - 2026-11-10
 
 ### Added

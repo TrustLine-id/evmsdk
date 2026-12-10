@@ -13,7 +13,11 @@ import {Trustlined} from "../Trustlined.sol";
 contract PaymentForwarder is Trustlined, ReentrancyGuard {
     using SafeERC20 for IERC20;
 
-    constructor(address trustlineValidationEngineLogic, address trustlineValidationEngineProxy) Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy) {}
+    constructor(
+        address trustlineValidationEngineLogic,
+        address trustlineValidationEngineProxy,
+        address trustlineValidationEngineOwner
+    ) Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy, trustlineValidationEngineOwner) {}
 
     /// @notice Pay native ethers to a recipient
     /// @param destination The recipient address

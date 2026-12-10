@@ -12,6 +12,11 @@ import {IValidationEngineInitializer} from "./interfaces/IValidationEngineInitia
 /// @author Trustline
 /// @notice Shared storage, events, and validation logic for Trustlined integrations
 /// @dev Not intended for direct inheritance — use `Trustlined` or `TrustlinedUpgradeable`.
+/// @dev The admin of a newly deployed Validation Engine (`initialOwner`) is always explicit, never `msg.sender`, so that
+///      a deployment through a factory (CREATE2 deployer, CreateX...) does not make the factory the engine admin.
+/// @dev An existing engine can be reused only by its admin, as `msg.sender` of the constructor or initializer. Once the
+///      admin is a timelock (which cannot deploy contracts), no new contract can reuse the engine: contracts that share
+///      an engine (e.g. a vault and its adapters) are deployed together, before the admin moves to the timelock.
 /// @dev Validation Engine proxies must not be deployed manually. Use the auto-deploy path (logic + zero proxy)
 ///      so the ERC1967 proxy is created and `initialize` runs atomically, or reuse a proxy previously deployed that way.
 /// @dev Integration requires direct inheritance into a contract that owns its storage layout. Not supported
@@ -23,7 +28,7 @@ abstract contract TrustlinedBase {
     /// @dev `engineProxy` is the freshly deployed ERC1967 proxy address for the Validation Engine instance.
     /// @dev Index this event to obtain the per-chain proxy address — it is not deterministic across chains (CREATE, not CREATE2).
     /// @dev `logic` is the Validation Engine implementation (logic) contract the proxy points to at deployment time.
-    /// @dev `initialOwner` is the address passed to the engine's `initialize(address)` call (typically the deployer/initializer).
+    /// @dev `initialOwner` is the address passed to the engine's `initialize(address)` call (the engine admin).
     event ValidationEngineDeployed(
         address indexed client,
         address indexed engineProxy,
@@ -47,8 +52,11 @@ abstract contract TrustlinedBase {
 
     /// @dev Deploys or adopts a Validation Engine proxy. Called from `Trustlined`'s constructor or `TrustlinedUpgradeable`'s initializer.
     /// @param logic The Validation Engine logic contract address (used only if `proxy` is zero)
-    /// @param proxy Optional Validation Engine proxy address. If non-zero, it must have been deployed atomically by `Trustlined` (not manually).
-    function _initializeValidationEngine(address logic, address proxy) internal {
+    /// @param proxy Optional Validation Engine proxy address. If non-zero, it must have been deployed atomically by
+    ///        `Trustlined` (not manually), and `msg.sender` must be its default admin.
+    /// @param initialOwner Admin of a newly deployed proxy (it also receives the engine's other initial roles); cannot be
+    ///        zero. Ignored when adopting `proxy`: adoption is authorized by `msg.sender`, never by a parameter.
+    function _initializeValidationEngine(address logic, address proxy, address initialOwner) internal {
         require(address(validationEngine) == address(0), "Already initialized");
 
         if (proxy != address(0)) {
@@ -64,8 +72,7 @@ abstract contract TrustlinedBase {
         } else {
             // Proxy address uses CREATE and is chain-/nonce-dependent — not reproducible cross-chain.
             _assertContractAccount(logic);
-
-            address initialOwner = msg.sender;
+            require(initialOwner != address(0), "Invalid initial owner");
 
             bytes memory data = abi.encodeCall(IValidationEngineInitializer.initialize, (initialOwner));
             address proxy_ = address(new ERC1967Proxy(logic, data));

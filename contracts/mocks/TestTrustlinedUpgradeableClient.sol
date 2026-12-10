@@ -10,8 +10,11 @@ contract TestTrustlinedUpgradeableClient is Initializable, TrustlinedUpgradeable
         _disableInitializers();
     }
 
-    function initialize(address trustlineValidationEngineLogic, address trustlineValidationEngineProxy) external initializer {
-        __Trustlined_init(trustlineValidationEngineLogic, trustlineValidationEngineProxy);
+    function initialize(address trustlineValidationEngineLogic, address trustlineValidationEngineProxy, address engineOwner)
+        external
+        initializer
+    {
+        __Trustlined_init(trustlineValidationEngineLogic, trustlineValidationEngineProxy, engineOwner);
     }
 
     function guardedNoArgs() external {

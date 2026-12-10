@@ -4,8 +4,8 @@ pragma solidity ^0.8;
 import {Trustlined} from "../Trustlined.sol";
 
 contract TestTrustlinedClient is Trustlined {
-    constructor(address trustlineValidationEngineLogic, address trustlineValidationEngineProxy)
-        Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy)
+    constructor(address trustlineValidationEngineLogic, address trustlineValidationEngineProxy, address engineOwner)
+        Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy, engineOwner)
     {}
 
     function guardedNoArgs() external {

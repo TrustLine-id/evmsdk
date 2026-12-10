@@ -46,7 +46,7 @@ contract TrustlineFirewall is Trustlined {
     /// @param _target Contract to protect; all calls are forwarded here.
     /// @param trustlineValidationEngineLogic Validation Engine logic (used if proxy is zero to deploy a new proxy).
     /// @param trustlineValidationEngineProxy Validation Engine proxy; if non-zero, used directly.
-    /// @param initialOwner Admin of the firewall; cannot be zero.
+    /// @param initialOwner Admin of the firewall, and of the Validation Engine if a new one is deployed; cannot be zero.
     /// @param initialOperator Optional first operator; zero to skip.
     /// @param initialPublicForward Initial value for `publicForward`.
     constructor(
@@ -56,7 +56,7 @@ contract TrustlineFirewall is Trustlined {
         address initialOwner,
         address initialOperator,
         bool initialPublicForward
-    ) Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy) {
+    ) Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy, initialOwner) {
         require(_target != address(0), "target zero");
         require(initialOwner != address(0), "owner zero");
         target = _target;

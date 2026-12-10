@@ -46,8 +46,9 @@ import {Trustlined} from "@trustline.id/evmsdk/contracts/Trustlined.sol";
 contract MyContract is Trustlined {
     constructor(
         address trustlineValidationEngineLogic,
-        address trustlineValidationEngineProxy
-    ) Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy) {}
+        address trustlineValidationEngineProxy,
+        address trustlineValidationEngineOwner
+    ) Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy, trustlineValidationEngineOwner) {}
 
     function transfer(address recipient, uint256 amount) external {
         // Validate sender only
@@ -71,6 +72,12 @@ contract MyContract is Trustlined {
 
 > Use `Trustlined` for regular (non-proxy) deployments where constructor initialization is expected.
 
+### Validation Engine owner
+
+The third argument, `trustlineValidationEngineOwner`, is the admin of the Validation Engine deployed with your contract (it also receives the engine's auditor and pauser roles). It is explicit, and cannot be zero: the engine admin is never taken from `msg.sender`. When your contract is deployed through a factory (deterministic CREATE2 deployer, CreateX, Safe singleton factory, or `new MyContract{salt: ...}()` in a Foundry script), `msg.sender` is the factory, which would otherwise become an admin that nobody controls. The owner is part of the init code, so a CREATE2 address commits to it.
+
+Pass your deployer account to keep the usual flow (onboard and configure the engine, then hand its admin over to a timelock), or your multisig directly. The argument is ignored when reusing an existing engine (see below).
+
 ### Using Existing Validation Engine Proxy
 
 If you already have a Validation Engine proxy that was **previously deployed atomically** by another `Trustlined` contract (via the auto-deploy path below), you can reuse it:
@@ -78,11 +85,13 @@ If you already have a Validation Engine proxy that was **previously deployed ato
 ```solidity
 contract MyContract is Trustlined {
     constructor(address existingValidationEngineProxy) 
-        Trustlined(address(0), existingValidationEngineProxy) {}
+        Trustlined(address(0), existingValidationEngineProxy, address(0)) {}
     
-    // If you pass address(0) for logic, the provided proxy will be used
+    // If you pass address(0) for logic, the provided proxy will be used (the owner argument is ignored)
 }
 ```
+
+Only the engine's admin can reuse it: the deployment reverts with `Invalid validation engine admin` unless `msg.sender` of your constructor (or initializer) is the engine's `defaultAdmin()`. Once the engine admin is a `TimelockController`, which cannot deploy contracts, **no new contract can reuse the engine**. Contracts meant to share an engine (for example a vault and its adapters) must therefore be deployed together, from the admin account, before the admin is handed over to the timelock. A contract added later gets its own engine. A contract deployed through a factory cannot reuse an engine either, since the factory is `msg.sender`.
 
 > **Important:** Never deploy a Validation Engine proxy manually (e.g. with a standalone `ERC1967Proxy` deployment followed by a separate `initialize` call). Only use proxies created by `Trustlined` during contract deployment, which deploys the proxy and calls `initialize` in a single atomic step. A manually deployed proxy may be left uninitialized or initialized by the wrong account.
 
@@ -92,8 +101,8 @@ To deploy a new Validation Engine proxy, pass the Trustline logic address and `a
 
 ```solidity
 contract MyContract is Trustlined {
-    constructor(address validationEngineLogic) 
-        Trustlined(validationEngineLogic, address(0)) {}
+    constructor(address validationEngineLogic, address validationEngineOwner) 
+        Trustlined(validationEngineLogic, address(0), validationEngineOwner) {}
     
     // A new Validation Engine proxy will be deployed automatically during contract deployment
 }
@@ -123,14 +132,14 @@ Validation Engine proxy addresses are **not deterministic across chains**. Track
 ```solidity
 // Supported — standalone dapp
 contract MyDapp is Trustlined {
-    constructor(address logic, address proxy) Trustlined(logic, proxy) {}
+    constructor(address logic, address proxy, address engineOwner) Trustlined(logic, proxy, engineOwner) {}
 }
 
 // Supported — token; ERC20 and Trustlined each own distinct slots
 contract MyToken is ERC20, Trustlined {
-    constructor(address logic, address proxy)
+    constructor(address logic, address proxy, address engineOwner)
         ERC20("My Token", "MYT")
-        Trustlined(logic, proxy)
+        Trustlined(logic, proxy, engineOwner)
     {}
 
     function transfer(address to, uint256 amount) public override returns (bool) {
@@ -143,8 +152,8 @@ contract MyToken is ERC20, Trustlined {
 
 // Supported — upgradeable; Initializable uses ERC-7201 namespaced storage in OpenZeppelin v5+
 contract MyDapp is Initializable, TrustlinedUpgradeable {
-    function initialize(address logic, address proxy) public initializer {
-        __Trustlined_init(logic, proxy);
+    function initialize(address logic, address proxy, address engineOwner) public initializer {
+        __Trustlined_init(logic, proxy, engineOwner);
     }
 }
 
@@ -163,17 +172,19 @@ Base abstract contract that provides transaction validation functionality. Inher
 ```solidity
 constructor(
     address trustlineValidationEngineLogic,
-    address trustlineValidationEngineProxy
+    address trustlineValidationEngineProxy,
+    address trustlineValidationEngineOwner
 )
 ```
 
 **Parameters:**
 - `trustlineValidationEngineLogic`: The Validation Engine logic contract address. Used only if `trustlineValidationEngineProxy` is `address(0)`. If both are provided, `trustlineValidationEngineProxy` takes precedence.
 - `trustlineValidationEngineProxy`: Optional Validation Engine proxy address. If provided (non-zero), it will be used directly. If `address(0)`, a new proxy will be deployed using the logic contract.
+- `trustlineValidationEngineOwner`: Admin of the newly deployed Validation Engine proxy; cannot be zero. Ignored when `trustlineValidationEngineProxy` is non-zero. See [Validation Engine owner](#validation-engine-owner).
 
 **Behavior:**
-- If `trustlineValidationEngineProxy` is non-zero: Uses the provided proxy directly (must have been deployed atomically by `Trustlined`, with `defaultAdmin` set to the caller)
-- If `trustlineValidationEngineProxy` is `address(0)`: Deploys a new ERC1967 proxy using `trustlineValidationEngineLogic` and calls `initialize` in the same transaction - **never deploy this proxy manually**. The proxy address is chain-specific and non-deterministic across networks (see [Cross-chain deployment](#cross-chain-deployment)).
+- If `trustlineValidationEngineProxy` is non-zero: Uses the provided proxy directly (must have been deployed atomically by `Trustlined`, and the caller must be its `defaultAdmin`)
+- If `trustlineValidationEngineProxy` is `address(0)`: Deploys a new ERC1967 proxy using `trustlineValidationEngineLogic` and calls `initialize(trustlineValidationEngineOwner)` in the same transaction - **never deploy this proxy manually**. The proxy address is chain-specific and non-deterministic across networks (see [Cross-chain deployment](#cross-chain-deployment)).
 
 #### Functions
 
@@ -288,7 +299,7 @@ event ValidationEngineDeployed(
 - `client`: The address of the integrating contract (i.e., the contract inheriting from Trustlined)
 - `engineProxy`: The freshly deployed ERC1967 proxy address for the Validation Engine instance
 - `logic`: The Validation Engine implementation (logic) contract the proxy points to at deployment time
-- `initialOwner`: The address passed to the engine's `initialize(address)` call (typically the deployer/initializer)
+- `initialOwner`: The address passed to the engine's `initialize(address)` call (the explicit engine owner passed to `Trustlined` / `__Trustlined_init`)
 
 ##### `ValidationEngineAdopted`
 
@@ -367,9 +378,10 @@ import {TrustlinedUpgradeable} from "@trustline.id/evmsdk/contracts/TrustlinedUp
 contract UpgradeableContract is Initializable, TrustlinedUpgradeable {
     function initialize(
         address trustlineValidationEngineLogic,
-        address trustlineValidationEngineProxy
+        address trustlineValidationEngineProxy,
+        address trustlineValidationEngineOwner
     ) public initializer {
-        __Trustlined_init(trustlineValidationEngineLogic, trustlineValidationEngineProxy);
+        __Trustlined_init(trustlineValidationEngineLogic, trustlineValidationEngineProxy, trustlineValidationEngineOwner);
     }
 
     function transfer(address to, uint256 amount) external {

@@ -23,7 +23,7 @@ describe("Trustlined integration paths", function () {
       await (await mock.initialize(deployer.address)).wait();
 
       const clientFactory = await ethers.getContractFactory("TestTrustlinedClient");
-      const client = await clientFactory.deploy(ethers.ZeroAddress, await mock.getAddress());
+      const client = await clientFactory.deploy(ethers.ZeroAddress, await mock.getAddress(), ethers.ZeroAddress);
       await client.waitForDeployment();
 
       expect(await client.validationEngine()).to.equal(await mock.getAddress());
@@ -36,7 +36,7 @@ describe("Trustlined integration paths", function () {
       const logic = await deployMockValidationEngine();
 
       const clientFactory = await ethers.getContractFactory("TestTrustlinedClient");
-      const client = await clientFactory.deploy(await logic.getAddress(), ethers.ZeroAddress);
+      const client = await clientFactory.deploy(await logic.getAddress(), ethers.ZeroAddress, deployer.address);
       await client.waitForDeployment();
 
       const validationEngineProxy = await client.validationEngine();
@@ -55,8 +55,63 @@ describe("Trustlined integration paths", function () {
       const clientFactory = await ethers.getContractFactory("TestTrustlinedClient");
 
       await expect(
-        clientFactory.deploy(ethers.ZeroAddress, await bad.getAddress())
+        clientFactory.deploy(ethers.ZeroAddress, await bad.getAddress(), ethers.ZeroAddress)
       ).to.be.revertedWith("Invalid validation engine");
+    });
+  });
+
+  describe("engine owner", function () {
+    async function deployThroughFactory(contractName, args) {
+      const create2 = await (await ethers.getContractFactory("TestCreate2Factory")).deploy();
+      await create2.waitForDeployment();
+      const contractFactory = await ethers.getContractFactory(contractName);
+      const initCode = (await contractFactory.getDeployTransaction(...args)).data;
+      const receipt = await (await create2.deploy(initCode, ethers.ZeroHash)).wait();
+      const deployed = create2.interface.parseLog(receipt.logs.find((l) => l.address === create2.target)).args.deployed;
+      return ethers.getContractAt(contractName, deployed);
+    }
+
+    it("gives a new engine to the explicit owner, not to the deployer", async function () {
+      const [, owner] = await ethers.getSigners();
+      const logic = await deployMockValidationEngine();
+      const clientFactory = await ethers.getContractFactory("TestTrustlinedClient");
+      const client = await clientFactory.deploy(await logic.getAddress(), ethers.ZeroAddress, owner.address);
+      await client.waitForDeployment();
+
+      const engine = await ethers.getContractAt("MockValidationEngine", await client.validationEngine());
+      expect(await engine.owner()).to.equal(owner.address);
+    });
+
+    it("gives a new engine to the explicit owner when deployed through a factory", async function () {
+      const [, owner] = await ethers.getSigners();
+      const logic = await deployMockValidationEngine();
+      const client = await deployThroughFactory("TestTrustlinedClient", [
+        await logic.getAddress(),
+        ethers.ZeroAddress,
+        owner.address,
+      ]);
+      const engine = await ethers.getContractAt("MockValidationEngine", await client.validationEngine());
+      expect(await engine.owner()).to.equal(owner.address);
+      await expect(client.guardedNoArgs()).to.not.be.reverted;
+    });
+
+    it("rejects a zero owner for a new engine", async function () {
+      const logic = await deployMockValidationEngine();
+      const clientFactory = await ethers.getContractFactory("TestTrustlinedClient");
+      await expect(
+        clientFactory.deploy(await logic.getAddress(), ethers.ZeroAddress, ethers.ZeroAddress)
+      ).to.be.revertedWith("Invalid initial owner");
+    });
+
+    it("lets only the engine admin reuse it, whatever owner is passed", async function () {
+      const [admin, stranger] = await ethers.getSigners();
+      const engine = await deployMockValidationEngine();
+      await (await engine.initialize(admin.address)).wait();
+
+      const strangerFactory = await ethers.getContractFactory("TestTrustlinedClient", stranger);
+      await expect(
+        strangerFactory.deploy(ethers.ZeroAddress, await engine.getAddress(), admin.address)
+      ).to.be.revertedWith("Invalid validation engine admin");
     });
   });
 
@@ -74,6 +129,7 @@ describe("Trustlined integration paths", function () {
       const initData = clientImplFactory.interface.encodeFunctionData("initialize", [
         await engineLogic.getAddress(),
         ethers.ZeroAddress,
+        deployer.address,
       ]);
       const clientProxy = await proxyFactory.deploy(await clientImpl.getAddress(), initData);
       await clientProxy.waitForDeployment();
@@ -88,7 +144,9 @@ describe("Trustlined integration paths", function () {
 
       await expect(client.guardedNoArgs()).to.not.be.reverted;
       await expect(client.guardedWithAddress(recipient.address)).to.not.be.reverted;
-      await expect(client.initialize(await engineLogic.getAddress(), ethers.ZeroAddress)).to.be.revertedWithCustomError(
+      await expect(
+        client.initialize(await engineLogic.getAddress(), ethers.ZeroAddress, deployer.address)
+      ).to.be.revertedWithCustomError(
         client,
         "InvalidInitialization"
       );
@@ -105,6 +163,7 @@ describe("Trustlined integration paths", function () {
       const initData = clientImplFactory.interface.encodeFunctionData("initialize", [
         ethers.ZeroAddress,
         await bad.getAddress(),
+        ethers.ZeroAddress,
       ]);
 
       await expect(proxyFactory.deploy(await clientImpl.getAddress(), initData)).to.be.revertedWith(
