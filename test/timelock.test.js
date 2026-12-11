@@ -3,6 +3,7 @@ const { ethers } = require("hardhat");
 
 const DAY = 86400;
 const HOUR = 3600;
+const ESCAPE = 7 * DAY;
 
 async function increaseTime(seconds) {
   await ethers.provider.send("evm_increaseTime", [seconds]);
@@ -26,6 +27,7 @@ describe("TrustlinedTimelockController", function () {
     const timelock = await (await ethers.getContractFactory("TrustlinedTimelockController")).deploy(
       HOUR, // floor
       2 * DAY, // default
+      ESCAPE, // no proof needed from this delay on
       [proposer.address],
       [executor.address],
       ethers.ZeroAddress,
@@ -104,7 +106,7 @@ describe("TrustlinedTimelockController", function () {
     ).wait();
   });
 
-  it("always requires Trustline and the default delay on itself, and cannot be configured for itself", async function () {
+  it("requires Trustline and the default delay on itself, and cannot be configured for itself", async function () {
     const { proposer, engine, timelock } = await deploy();
     const self = await timelock.getAddress();
     const data = timelock.interface.encodeFunctionData("setDefaultDelay", [DAY]);
@@ -118,7 +120,7 @@ describe("TrustlinedTimelockController", function () {
     const nonce = await ethers.provider.getTransactionCount(deployer.address);
     const predicted = ethers.getCreateAddress({ from: deployer.address, nonce });
     await expect(
-      factory.deploy(HOUR, DAY, [], [], ethers.ZeroAddress,
+      factory.deploy(HOUR, DAY, ESCAPE, [], [], ethers.ZeroAddress,
         [{ target: predicted, selector: "0x12345678", delay: 0, trustlineRequired: false }],
         ethers.ZeroAddress, await engine.getAddress(), ethers.ZeroAddress)
     ).to.be.revertedWithCustomError(timelock, "TimelockSelfOperationNotConfigurable");
@@ -166,6 +168,10 @@ describe("TrustlinedTimelockController", function () {
     await expect(
       timelock.connect(stranger).setOperationConfig(await target.getAddress(), "0x12345678", 0, false)
     ).to.be.revertedWithCustomError(timelock, "TimelockUnauthorizedSelfCall");
+    await expect(timelock.connect(stranger).setEscapeDelay(ESCAPE)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockUnauthorizedSelfCall"
+    );
   });
 
   it("makes every operation wait at least the floor, even when it is raised above the default", async function () {
@@ -189,5 +195,91 @@ describe("TrustlinedTimelockController", function () {
       timelock,
       "TimelockDelayTooShort"
     );
+  });
+
+  it("schedules any operation without a proof on the escape delay, under the cancellers' veto", async function () {
+    const { proposer, executor, stranger, engine, target, timelock } = await deploy();
+    const t = await target.getAddress();
+    const data = target.interface.encodeFunctionData("setValue", [9]);
+    expect(await timelock.getEscapeDelay()).to.equal(BigInt(ESCAPE));
+
+    // The engine rejects every proof (e.g. paused, or its registry gone)
+    await (await engine.setShouldPass(false)).wait();
+    await expect(timelock.connect(proposer).schedule(...op(t, data, ESCAPE - 1))).to.be.revertedWith("Not compliant");
+    await expect(timelock.connect(stranger).schedule(...op(t, data, ESCAPE))).to.be.revertedWithCustomError(
+      timelock,
+      "AccessControlUnauthorizedAccount"
+    );
+
+    // A proposer (also a canceller) can veto it
+    await (await timelock.connect(proposer).schedule(...op(t, data, ESCAPE))).wait();
+    const id = await timelock.hashOperation(...op(t, data, ESCAPE).slice(0, 5));
+    await (await timelock.connect(proposer).cancel(id)).wait();
+    expect(await timelock.isOperation(id)).to.equal(false);
+
+    // Otherwise it runs once ready
+    await (await timelock.connect(proposer).schedule(...op(t, data, ESCAPE))).wait();
+    await increaseTime(ESCAPE);
+    await (await timelock.connect(executor).execute(...op(t, data, ESCAPE).slice(0, 5))).wait();
+    expect(await target.value()).to.equal(9n);
+
+    // Batches too
+    const unpause = target.interface.encodeFunctionData("unpause");
+    await (
+      await timelock.connect(proposer).scheduleBatch([t, t], [0, 0], [unpause, data], ethers.ZeroHash, ethers.ZeroHash, ESCAPE)
+    ).wait();
+  });
+
+  it("keeps a configured delay above the escape delay", async function () {
+    const { proposer, engine, target, timelock } = await deploy({
+      configs: (t) => [{ target: t, selector: ethers.id("setValue(uint256)").slice(0, 10), delay: 2 * ESCAPE, trustlineRequired: true }],
+    });
+    const t = await target.getAddress();
+    const data = target.interface.encodeFunctionData("setValue", [9]);
+    await (await engine.setShouldPass(false)).wait();
+    await expect(timelock.connect(proposer).schedule(...op(t, data, ESCAPE))).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockDelayTooShort"
+    );
+    await (await timelock.connect(proposer).schedule(...op(t, data, 2 * ESCAPE))).wait();
+  });
+
+  it("keeps the escape delay at least the default delay, and needs it to shorten it", async function () {
+    const { proposer, executor, engine, timelock } = await deploy();
+    const self = await timelock.getAddress();
+    const [deployer] = await ethers.getSigners();
+    const factory = await ethers.getContractFactory("TrustlinedTimelockController");
+    await expect(
+      factory.deploy(HOUR, DAY, DAY - 1, [], [], ethers.ZeroAddress, [], ethers.ZeroAddress, await engine.getAddress(), deployer.address)
+    ).to.be.revertedWithCustomError(timelock, "TimelockInvalidEscapeDelay");
+
+    const shorter = timelock.interface.encodeFunctionData("setEscapeDelay", [2 * DAY]);
+    expect(await timelock.getOperationRequirements(self, shorter)).to.deep.equal([BigInt(ESCAPE), true]);
+    await expect(timelock.connect(proposer).schedule(...op(self, shorter, 2 * DAY))).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockDelayTooShort"
+    );
+
+    // The default delay cannot go above the escape delay
+    const above = timelock.interface.encodeFunctionData("setDefaultDelay", [ESCAPE + 1]);
+    await (await timelock.connect(proposer).schedule(...op(self, above, 2 * DAY))).wait();
+    await increaseTime(2 * DAY);
+    await expect(timelock.connect(executor).execute(...op(self, above, 2 * DAY).slice(0, 5))).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockInvalidEscapeDelay"
+    );
+
+    // Below the default delay: refused; at the default delay: accepted
+    const below = timelock.interface.encodeFunctionData("setEscapeDelay", [DAY]);
+    await (await timelock.connect(proposer).schedule(...op(self, below, ESCAPE))).wait();
+    await increaseTime(ESCAPE);
+    await expect(timelock.connect(executor).execute(...op(self, below, ESCAPE).slice(0, 5))).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockInvalidEscapeDelay"
+    );
+    await (await timelock.connect(proposer).schedule(...op(self, shorter, ESCAPE))).wait();
+    await increaseTime(ESCAPE);
+    await (await timelock.connect(executor).execute(...op(self, shorter, ESCAPE).slice(0, 5))).wait();
+    expect(await timelock.getEscapeDelay()).to.equal(BigInt(2 * DAY));
   });
 });

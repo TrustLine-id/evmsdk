@@ -11,9 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `TrustlinedTimelockController`: OpenZeppelin `TimelockController` whose `schedule` /
   `scheduleBatch` require a Trustline proof for the proposer, with a delay and a Trustline
-  requirement per operation (target + selector). Operations on the timelock itself always need a
-  proof and the default delay; reconfiguring an operation needs its current delay; `cancel` and
-  `execute` never need a proof. Meant to hold the admin roles of protected contracts and of their
+  requirement per operation (target + selector). Operations on the timelock itself need a proof
+  and the default delay; reconfiguring an operation needs its current delay; `cancel` and
+  `execute` never need a proof. An escape delay (`escapeDelay`, e.g. 7 days) lets proposers schedule
+  any operation without a proof, so that the timelock can still repair the Validation Engine it
+  relies on. Meant to hold the admin roles of protected contracts and of their
   Validation Engine, whose admin functions then need no `requireTrustline()` of their own.
 
 ### Changed

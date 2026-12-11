@@ -18,11 +18,16 @@ import {Trustlined} from "../Trustlined.sol";
 ///        timelock itself.
 ///      - `setOperationConfig` sets a delay (at least the floor) and whether a Trustline proof is required for one
 ///        function of one target, e.g. a short delay and no proof for `unpause()` on a Validation Engine.
+///      - `getEscapeDelay()` (at least the default delay, e.g. 7 days): an operation scheduled with at least this
+///        delay needs no Trustline proof. The timelock relies on a Validation Engine it may administer itself: if
+///        that engine stays paused or cannot validate proofs, proposers can still repair it, or change anything
+///        else, on this longer delay, which cancellers can veto as usual.
 /// @dev Safety rules:
-///      - Operations on the timelock itself (roles, delays, configuration) always need a Trustline proof and at
-///        least the default delay; they cannot be configured.
+///      - Operations on the timelock itself (roles, delays, configuration) need a Trustline proof (below the escape
+///        delay) and at least the default delay; they cannot be configured.
 ///      - Changing the configuration of an operation needs at least its current delay, so a delay can never be
-///        shortened faster than it runs.
+///        shortened faster than it runs; changing the escape delay needs at least the escape delay.
+///      - A delay chosen for an operation always applies, even above the escape delay.
 ///      - `cancel` and `execute` never need a Trustline proof: cancelling only reduces risk, and the proof was
 ///        checked at scheduling time.
 ///      - Deploy it with `admin = address(0)`, so that the timelock administers itself.
@@ -42,9 +47,11 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     }
 
     uint256 private _defaultDelay;
+    uint256 private _escapeDelay;
     mapping(address target => mapping(bytes4 selector => StoredConfig)) private _configs;
 
     event DefaultDelayChange(uint256 oldDuration, uint256 newDuration);
+    event EscapeDelayChange(uint256 oldDuration, uint256 newDuration);
     event OperationConfigChange(address indexed target, bytes4 indexed selector, uint256 delay, bool trustlineRequired);
     event OperationConfigCleared(address indexed target, bytes4 indexed selector);
 
@@ -52,9 +59,11 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     error TimelockInvalidDefaultDelay(uint256 defaultDelay, uint256 minDelay);
     error TimelockSelfOperationNotConfigurable();
     error TimelockDelayTooShort(uint256 delay, uint256 requiredDelay);
+    error TimelockInvalidEscapeDelay(uint256 escapeDelay, uint256 defaultDelay);
 
     /// @param minDelay Floor for every operation (OpenZeppelin `minDelay`).
     /// @param defaultDelay Delay of unconfigured operations and of operations on the timelock itself; at least `minDelay`.
+    /// @param escapeDelay From this delay on, scheduling needs no Trustline proof; at least `defaultDelay` (e.g. 7 days).
     /// @param proposers Accounts allowed to schedule (and cancel) operations; they must be able to authenticate with Trustline.
     /// @param executors Accounts allowed to execute ready operations (`address(0)` lets anyone execute).
     /// @param admin Optional external admin; should be `address(0)`.
@@ -66,6 +75,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     constructor(
         uint256 minDelay,
         uint256 defaultDelay,
+        uint256 escapeDelay,
         address[] memory proposers,
         address[] memory executors,
         address admin,
@@ -80,6 +90,9 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         if (defaultDelay < minDelay) revert TimelockInvalidDefaultDelay(defaultDelay, minDelay);
         _defaultDelay = defaultDelay;
         emit DefaultDelayChange(0, defaultDelay);
+        if (escapeDelay < defaultDelay) revert TimelockInvalidEscapeDelay(escapeDelay, defaultDelay);
+        _escapeDelay = escapeDelay;
+        emit EscapeDelayChange(0, escapeDelay);
         for (uint256 i = 0; i < configs.length; ++i) {
             _setOperationConfig(configs[i].target, configs[i].selector, configs[i].delay, configs[i].trustlineRequired);
         }
@@ -92,6 +105,11 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         return _defaultDelay;
     }
 
+    /// @notice Delay from which an operation can be scheduled without a Trustline proof.
+    function getEscapeDelay() public view returns (uint256) {
+        return _escapeDelay;
+    }
+
     /// @notice Configuration of `selector` on `target`; `configured` is false when the defaults apply.
     function getOperationConfig(address target, bytes4 selector)
         public
@@ -102,7 +120,8 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         return (config.configured, config.delay, config.trustlineRequired);
     }
 
-    /// @notice Minimum delay and Trustline requirement to schedule a call of `data` on `target`.
+    /// @notice Minimum delay and Trustline requirement to schedule a call of `data` on `target`, below the escape
+    ///         delay. With at least `max(delay, getEscapeDelay())`, no Trustline proof is needed.
     function getOperationRequirements(address target, bytes calldata data)
         public
         view
@@ -111,6 +130,8 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         bytes4 selector = _selector(data);
         if (target == address(this)) {
             delay = _defaultDelay;
+            // Changing the escape delay needs at least the escape delay
+            if (selector == this.setEscapeDelay.selector && _escapeDelay > delay) delay = _escapeDelay;
             // Reconfiguring an operation needs at least its current delay
             if (selector == this.setOperationConfig.selector || selector == this.clearOperationConfig.selector) {
                 (address configTarget, bytes4 configSelector) = abi.decode(data[4:], (address, bytes4));
@@ -128,7 +149,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
 
     /// @inheritdoc TimelockController
     /// @dev Also requires `delay` to cover the operation's delay, and a Trustline proof for the proposer unless the
-    ///      operation is configured without one.
+    ///      operation is configured without one or `delay` reaches the escape delay.
     function schedule(
         address target,
         uint256 value,
@@ -139,12 +160,13 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     ) public virtual override {
         (uint256 requiredDelay, bool trustlineRequired) = getOperationRequirements(target, data);
         if (delay < requiredDelay) revert TimelockDelayTooShort(delay, requiredDelay);
-        if (trustlineRequired) requireTrustline();
+        if (trustlineRequired && delay < _escapeDelay) requireTrustline();
         super.schedule(target, value, data, predecessor, salt, delay);
     }
 
     /// @inheritdoc TimelockController
-    /// @dev The batch takes the longest delay of its calls, and needs a Trustline proof if any call does.
+    /// @dev The batch takes the longest delay of its calls, and needs a Trustline proof if any call does, below the
+    ///      escape delay.
     function scheduleBatch(
         address[] calldata targets,
         uint256[] calldata values,
@@ -161,7 +183,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
             trustlineRequired = trustlineRequired || callTrustline;
         }
         if (delay < requiredDelay) revert TimelockDelayTooShort(delay, requiredDelay);
-        if (trustlineRequired) requireTrustline();
+        if (trustlineRequired && delay < _escapeDelay) requireTrustline();
         super.scheduleBatch(targets, values, payloads, predecessor, salt, delay);
     }
 
@@ -183,12 +205,22 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     }
 
     /// @notice Sets the delay of unconfigured operations and of operations on the timelock itself.
-    /// @dev Only through the timelock; at least `getMinDelay()`.
+    /// @dev Only through the timelock; at least `getMinDelay()`, at most `getEscapeDelay()`.
     function setDefaultDelay(uint256 newDelay) external {
         _onlySelf();
         if (newDelay < getMinDelay()) revert TimelockInvalidDefaultDelay(newDelay, getMinDelay());
+        if (newDelay > _escapeDelay) revert TimelockInvalidEscapeDelay(_escapeDelay, newDelay);
         emit DefaultDelayChange(_defaultDelay, newDelay);
         _defaultDelay = newDelay;
+    }
+
+    /// @notice Sets the delay from which scheduling needs no Trustline proof.
+    /// @dev Only through the timelock, with at least the current escape delay; at least `getDefaultDelay()`.
+    function setEscapeDelay(uint256 newDelay) external {
+        _onlySelf();
+        if (newDelay < _defaultDelay) revert TimelockInvalidEscapeDelay(newDelay, _defaultDelay);
+        emit EscapeDelayChange(_escapeDelay, newDelay);
+        _escapeDelay = newDelay;
     }
 
     // ---------- Internals ----------

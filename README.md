@@ -172,20 +172,37 @@ Each operation, identified by its target contract and function selector, has a d
 |---|---|---|
 | Not configured | `getDefaultDelay()` | required |
 | Configured (`setOperationConfig`) | its own delay, at least `getMinDelay()` | as configured |
-| On the timelock itself (roles, delays, configuration) | at least `getDefaultDelay()`, and at least the current delay of the operation being reconfigured | always required, not configurable |
+| On the timelock itself (roles, delays, configuration) | at least `getDefaultDelay()`, and at least the current delay of the operation being reconfigured (of the escape delay, for `setEscapeDelay`) | required, not configurable |
+| Any operation scheduled with at least `getEscapeDelay()` | as above | **not required** (escape hatch, see below) |
 | `cancel` (proposers / cancellers), `execute` (executors) | — | never |
 
-A batch takes the longest delay of its calls and needs a proof if any call does. Initial configurations are passed to the constructor; afterwards they change only through the timelock.
+A batch takes the longest delay of its calls and needs a proof if any call does, below the escape delay. Initial configurations are passed to the constructor; afterwards they change only through the timelock.
 
 Recommended configuration for a Validation Engine whose admin is the timelock (the engine's own `pause()` stays outside the timelock and outside Trustline, held by `PAUSER_ROLE` so that it can act at once):
 
 | Engine operation | Delay | Trustline |
 |---|---|---|
 | `upgradeToAndCall`, `setValidationConfiguration`, `updateValidationRegistry`, `beginDefaultAdminTransfer`, `changeDefaultAdminDelay` | long (default) | yes |
-| `grantRole`, `revokeRole` | default | yes |
+| `grantRole` | default | yes |
+| `revokeRole` | default | **no**: it only takes a role away, and must be possible while the engine is paused (see [Incident response](#incident-response)) |
+| `acceptDefaultAdminTransfer` | default | **no**: it only completes a transfer the current admin started |
 | `unpause()` | short | **no**: while the engine is paused it rejects every proof, so resuming must not need one |
 
-Constructor: `(minDelay, defaultDelay, proposers, executors, admin, configs, logic, proxy, engineOwner)`. Pass `admin = address(0)` so that the timelock administers itself. To share the engine of the contracts it administers, pass it as `proxy` and deploy the timelock from the engine admin, together with those contracts and before the admin moves to the timelock (see [Using Existing Validation Engine Proxy](#using-existing-validation-engine-proxy)).
+Constructor: `(minDelay, defaultDelay, escapeDelay, proposers, executors, admin, configs, logic, proxy, engineOwner)`, with `minDelay ≤ defaultDelay ≤ escapeDelay` (recommended escape delay: 7 days). Pass `admin = address(0)` so that the timelock administers itself. To share the engine of the contracts it administers, pass it as `proxy` and deploy the timelock from the engine admin, together with those contracts and before the admin moves to the timelock (see [Using Existing Validation Engine Proxy](#using-existing-validation-engine-proxy)).
+
+### Escape hatch
+
+The timelock relies on a Validation Engine, often the very one it administers. If that engine cannot validate proofs (it stays paused, its registry no longer trusts the oracle, a proposer can no longer authenticate), operations that need a proof could not be scheduled, including the ones that would repair it. A proposer can therefore schedule **any** operation without a proof with a delay of at least `getEscapeDelay()`. Cancellers can veto it like any other operation, and a delay configured above the escape delay still applies. Changing the escape delay (`setEscapeDelay`) needs at least the current escape delay; the default delay cannot exceed it.
+
+### Registering the timelock with Trustline
+
+The timelock is a protected contract like any other: its `schedule` and `scheduleBatch` ask Trustline for a proof for the proposer. Register it on [onboarding.trustline.id](https://onboarding.trustline.id), which does this for you if you wish: its address on your chain, its Validation Engine, and a policy for `schedule` and `scheduleBatch` (value 0), e.g. "the proposer is a known member of the team". The proof covers the whole call, so the policy sees the targets and their calldata. Until it is registered, Trustline refuses every proof for it: only operations configured without a proof, and the escape hatch, can be scheduled.
+
+### Incident response
+
+- **A pauser keeps the engine paused.** `pause()` is immediate and a compromised pauser can pause again after every `unpause()`. While the engine is paused it rejects every proof, which is why `revokeRole` and `unpause()` are configured without one: schedule `revokeRole(PAUSER_ROLE, <pauser>)` and `unpause()` in one `scheduleBatch` (or `unpause()` with the `revokeRole` operation as `predecessor`), so that the engine resumes only once the pauser is gone. `grantRole` waits until the engine runs again.
+- **The registry changes.** Every engine of the chain reads `isOracle` from the Trustline registry: a new oracle is public on the registry's timelock for its whole delay (at least 48 hours) before it can publish. Watch the registry's and its timelock's events; if a change is not acceptable, pause your engine (your pausers act at once), then move it to another registry (`updateValidationRegistry`, through the escape hatch if the engine can no longer validate proofs).
+- **The engine cannot validate proofs** (lost oracle, proposer locked out): use the escape hatch.
 
 ## API Reference
 
