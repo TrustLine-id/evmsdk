@@ -12,7 +12,7 @@ async function increaseTime(seconds) {
 
 describe("TrustlinedTimelockController", function () {
   async function deploy({ configs = (target) => [] } = {}) {
-    const [deployer, proposer, executor, stranger] = await ethers.getSigners();
+    const [deployer, proposer, executor, stranger, canceller] = await ethers.getSigners();
 
     const engine = await (await ethers.getContractFactory("MockValidationEngine")).deploy();
     await engine.waitForDeployment();
@@ -30,7 +30,7 @@ describe("TrustlinedTimelockController", function () {
       ESCAPE, // no proof needed from this delay on
       [proposer.address],
       [executor.address],
-      ethers.ZeroAddress,
+      [canceller.address],
       configs(await target.getAddress()),
       ethers.ZeroAddress,
       await engine.getAddress(), // shares the engine: deployed by its admin
@@ -39,7 +39,7 @@ describe("TrustlinedTimelockController", function () {
     await timelock.waitForDeployment();
     expect(await timelock.getAddress()).to.equal(timelockAddress);
 
-    return { deployer, proposer, executor, stranger, engine, target, timelock };
+    return { deployer, proposer, executor, stranger, canceller, engine, target, timelock };
   }
 
   const unpauseConfig = (target) => [
@@ -120,7 +120,7 @@ describe("TrustlinedTimelockController", function () {
     const nonce = await ethers.provider.getTransactionCount(deployer.address);
     const predicted = ethers.getCreateAddress({ from: deployer.address, nonce });
     await expect(
-      factory.deploy(HOUR, DAY, ESCAPE, [], [], ethers.ZeroAddress,
+      factory.deploy(HOUR, DAY, ESCAPE, [], [], [],
         [{ target: predicted, selector: "0x12345678", delay: 0, trustlineRequired: false }],
         ethers.ZeroAddress, await engine.getAddress(), ethers.ZeroAddress)
     ).to.be.revertedWithCustomError(timelock, "TimelockSelfOperationNotConfigurable");
@@ -172,6 +172,66 @@ describe("TrustlinedTimelockController", function () {
       timelock,
       "TimelockUnauthorizedSelfCall"
     );
+    await expect(
+      timelock.connect(stranger).clearOperationConfig(await target.getAddress(), "0x12345678")
+    ).to.be.revertedWithCustomError(timelock, "TimelockUnauthorizedSelfCall");
+    await expect(timelock.connect(stranger).updateDelay(0)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockUnauthorizedCaller"
+    );
+  });
+
+  it("keeps the admin role with the timelock alone", async function () {
+    const { proposer, executor, stranger, timelock } = await deploy();
+    const self = await timelock.getAddress();
+    const ADMIN = await timelock.DEFAULT_ADMIN_ROLE();
+    const PROPOSER = await timelock.PROPOSER_ROLE();
+
+    // A grant of the admin role can be scheduled on the default delay, but never runs: otherwise the new admin
+    // would grant and revoke roles at once
+    const grant = timelock.interface.encodeFunctionData("grantRole", [ADMIN, stranger.address]);
+    await (await timelock.connect(proposer).schedule(...op(self, grant, 2 * DAY))).wait();
+    await increaseTime(2 * DAY);
+    await expect(
+      timelock.connect(executor).execute(...op(self, grant, 2 * DAY).slice(0, 5))
+    ).to.be.revertedWithCustomError(timelock, "TimelockAdminRoleLocked");
+
+    // Nor can the timelock lose it (it would freeze its roles)
+    for (const data of [
+      timelock.interface.encodeFunctionData("revokeRole", [ADMIN, self]),
+      timelock.interface.encodeFunctionData("renounceRole", [ADMIN, self]),
+    ]) {
+      await (await timelock.connect(proposer).schedule(...op(self, data, 2 * DAY))).wait();
+      await increaseTime(2 * DAY);
+      await expect(
+        timelock.connect(executor).execute(...op(self, data, 2 * DAY).slice(0, 5))
+      ).to.be.revertedWithCustomError(timelock, "TimelockAdminRoleLocked");
+    }
+    expect(await timelock.hasRole(ADMIN, self)).to.equal(true);
+    expect(await timelock.hasRole(ADMIN, stranger.address)).to.equal(false);
+
+    // Other roles still change through the timelock
+    const addProposer = timelock.interface.encodeFunctionData("grantRole", [PROPOSER, stranger.address]);
+    await (await timelock.connect(proposer).schedule(...op(self, addProposer, 2 * DAY))).wait();
+    await increaseTime(2 * DAY);
+    await (await timelock.connect(executor).execute(...op(self, addProposer, 2 * DAY).slice(0, 5))).wait();
+    expect(await timelock.hasRole(PROPOSER, stranger.address)).to.equal(true);
+  });
+
+  it("takes its cancellers in its constructor: they veto but cannot schedule", async function () {
+    const { proposer, canceller, target, timelock } = await deploy();
+    const t = await target.getAddress();
+    const data = target.interface.encodeFunctionData("setValue", [7]);
+
+    expect(await timelock.hasRole(await timelock.CANCELLER_ROLE(), canceller.address)).to.equal(true);
+    await expect(timelock.connect(canceller).schedule(...op(t, data, 2 * DAY))).to.be.revertedWithCustomError(
+      timelock,
+      "AccessControlUnauthorizedAccount"
+    );
+    await (await timelock.connect(proposer).schedule(...op(t, data, 2 * DAY))).wait();
+    const id = await timelock.hashOperation(...op(t, data, 2 * DAY).slice(0, 5));
+    await (await timelock.connect(canceller).cancel(id)).wait();
+    expect(await timelock.isOperation(id)).to.equal(false);
   });
 
   it("makes every operation wait at least the floor, even when it is raised above the default", async function () {
@@ -250,7 +310,7 @@ describe("TrustlinedTimelockController", function () {
     const [deployer] = await ethers.getSigners();
     const factory = await ethers.getContractFactory("TrustlinedTimelockController");
     await expect(
-      factory.deploy(HOUR, DAY, DAY - 1, [], [], ethers.ZeroAddress, [], ethers.ZeroAddress, await engine.getAddress(), deployer.address)
+      factory.deploy(HOUR, DAY, DAY - 1, [], [], [], [], ethers.ZeroAddress, await engine.getAddress(), deployer.address)
     ).to.be.revertedWithCustomError(timelock, "TimelockInvalidEscapeDelay");
 
     const shorter = timelock.interface.encodeFunctionData("setEscapeDelay", [2 * DAY]);

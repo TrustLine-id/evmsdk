@@ -204,7 +204,7 @@ Each operation, identified by its target contract and function selector, has a d
 | Configured (`setOperationConfig`) | its own delay, at least `getMinDelay()` | as configured |
 | On the timelock itself (roles, delays, configuration) | at least `getDefaultDelay()`, and at least the current delay of the operation being reconfigured (of the escape delay, for `setEscapeDelay`) | required, not configurable |
 | Any operation scheduled with at least `getEscapeDelay()` | as above | **not required** (escape hatch, see below) |
-| `cancel` (proposers / cancellers), `execute` (executors) | — | never |
+| `cancel` (proposers, cancellers), `execute` (executors, or anyone if `address(0)` is one) | — | never |
 
 A batch takes the longest delay of its calls and needs a proof if any call does, below the escape delay. Initial configurations are passed to the constructor; afterwards they change only through the timelock.
 
@@ -218,7 +218,9 @@ Recommended configuration for a Validation Engine whose admin is the timelock (t
 | `acceptDefaultAdminTransfer` | default | **no**: it only completes a transfer the current admin started |
 | `unpause()` | short | **no**: while the engine is paused it rejects every proof, so resuming must not need one |
 
-Constructor: `(minDelay, defaultDelay, escapeDelay, proposers, executors, admin, configs, logic, proxy, engineOwner)`, with `minDelay ≤ defaultDelay ≤ escapeDelay` (recommended escape delay: 7 days). Pass `admin = address(0)` so that the timelock administers itself. To share the engine of the contracts it administers, pass it as `proxy` and deploy the timelock from the engine admin, together with those contracts and before the admin moves to the timelock (see [Using Existing Validation Engine Proxy](#using-existing-validation-engine-proxy)).
+Constructor: `(minDelay, defaultDelay, escapeDelay, proposers, executors, cancellers, configs, logic, proxy, engineOwner)`, with `minDelay ≤ defaultDelay ≤ escapeDelay` (recommended escape delay: 7 days). Proposers can also cancel; `cancellers` can only cancel, e.g. a multisig that can veto any operation during its delay. To share the engine of the contracts it administers, pass it as `proxy` and deploy the timelock from the engine admin, together with those contracts and before the admin moves to the timelock (see [Using Existing Validation Engine Proxy](#using-existing-validation-engine-proxy)).
+
+The timelock is its own admin, for good. Its settings (`setOperationConfig`, `clearOperationConfig`, `setDefaultDelay`, `setEscapeDelay`, `updateDelay`) can only be called by the timelock itself, so only a ready operation can change them. `DEFAULT_ADMIN_ROLE` is never granted to another account and the timelock never loses it (`grantRole`, `revokeRole` and `renounceRole` on it revert with `TimelockAdminRoleLocked`), so roles too change only through scheduled operations. Otherwise one operation on the default delay could hand the admin role to an outside account, which could then change roles at once, for example remove every canceller.
 
 ### Escape hatch
 

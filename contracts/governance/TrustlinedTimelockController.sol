@@ -30,7 +30,11 @@ import {Trustlined} from "../Trustlined.sol";
 ///      - A delay chosen for an operation always applies, even above the escape delay.
 ///      - `cancel` and `execute` never need a Trustline proof: cancelling only reduces risk, and the proof was
 ///        checked at scheduling time.
-///      - Deploy it with `admin = address(0)`, so that the timelock administers itself.
+///      - The timelock is its own admin, for good. Its settings (`setOperationConfig`, `clearOperationConfig`,
+///        `setDefaultDelay`, `setEscapeDelay`, `updateDelay`) can only be called by the timelock itself, so only a
+///        ready operation can change them. `DEFAULT_ADMIN_ROLE` is never granted to another account and the
+///        timelock never loses it, so roles too change only through scheduled operations; the cancellers are
+///        therefore set in the constructor.
 contract TrustlinedTimelockController is TimelockController, Trustlined {
     /// @notice Delay and Trustline requirement of one operation (target + selector).
     struct OperationConfig {
@@ -60,13 +64,15 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     error TimelockSelfOperationNotConfigurable();
     error TimelockDelayTooShort(uint256 delay, uint256 requiredDelay);
     error TimelockInvalidEscapeDelay(uint256 escapeDelay, uint256 defaultDelay);
+    error TimelockAdminRoleLocked();
 
     /// @param minDelay Floor for every operation (OpenZeppelin `minDelay`).
     /// @param defaultDelay Delay of unconfigured operations and of operations on the timelock itself; at least `minDelay`.
     /// @param escapeDelay From this delay on, scheduling needs no Trustline proof; at least `defaultDelay` (e.g. 7 days).
     /// @param proposers Accounts allowed to schedule (and cancel) operations; they must be able to authenticate with Trustline.
     /// @param executors Accounts allowed to execute ready operations (`address(0)` lets anyone execute).
-    /// @param admin Optional external admin; should be `address(0)`.
+    /// @param cancellers Accounts allowed to cancel only, besides the proposers: e.g. a multisig that can veto any
+    ///        operation during its delay.
     /// @param configs Initial per-operation configurations (e.g. `unpause()` on the Validation Engine).
     /// @param trustlineValidationEngineLogic See `Trustlined`.
     /// @param trustlineValidationEngineProxy See `Trustlined`. To share the protected contracts' engine, pass it here
@@ -78,15 +84,18 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         uint256 escapeDelay,
         address[] memory proposers,
         address[] memory executors,
-        address admin,
+        address[] memory cancellers,
         OperationConfig[] memory configs,
         address trustlineValidationEngineLogic,
         address trustlineValidationEngineProxy,
         address trustlineValidationEngineOwner
     )
-        TimelockController(minDelay, proposers, executors, admin)
+        TimelockController(minDelay, proposers, executors, address(0))
         Trustlined(trustlineValidationEngineLogic, trustlineValidationEngineProxy, trustlineValidationEngineOwner)
     {
+        for (uint256 i = 0; i < cancellers.length; ++i) {
+            _grantRole(CANCELLER_ROLE, cancellers[i]);
+        }
         if (defaultDelay < minDelay) revert TimelockInvalidDefaultDelay(defaultDelay, minDelay);
         _defaultDelay = defaultDelay;
         emit DefaultDelayChange(0, defaultDelay);
@@ -221,6 +230,22 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         if (newDelay < _defaultDelay) revert TimelockInvalidEscapeDelay(newDelay, _defaultDelay);
         emit EscapeDelayChange(_escapeDelay, newDelay);
         _escapeDelay = newDelay;
+    }
+
+    // ---------- Admin role (the timelock only, for good) ----------
+
+    /// @dev Roles change through scheduled operations (`grantRole`, `revokeRole` called by the timelock). The admin
+    ///      role itself stays with the timelock alone: otherwise one operation on the default delay would hand roles
+    ///      to an account that then acts without any delay.
+    function _grantRole(bytes32 role, address account) internal virtual override returns (bool) {
+        if (role == DEFAULT_ADMIN_ROLE && account != address(this)) revert TimelockAdminRoleLocked();
+        return super._grantRole(role, account);
+    }
+
+    /// @dev The timelock never loses the admin role (it would freeze its roles).
+    function _revokeRole(bytes32 role, address account) internal virtual override returns (bool) {
+        if (role == DEFAULT_ADMIN_ROLE) revert TimelockAdminRoleLocked();
+        return super._revokeRole(role, account);
     }
 
     // ---------- Internals ----------

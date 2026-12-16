@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** `TrustlinedTimelockController` is its own admin, for good. Its constructor takes
+  `cancellers` (accounts that can only cancel, e.g. a multisig) in place of `admin`:
+  `(minDelay, defaultDelay, escapeDelay, proposers, executors, cancellers, configs, logic, proxy,
+  engineOwner)`. `DEFAULT_ADMIN_ROLE` can no longer be granted to another account, nor revoked
+  from or renounced by the timelock (`TimelockAdminRoleLocked`). Before, one operation on the
+  default delay could grant it to an outside account, which could then change roles at once, for
+  example remove every canceller. The timelock's settings already needed the timelock
+  itself. **Migration:** pass the cancellers instead of `address(0)`; an external admin is no
+  longer possible.
+
 ### Documentation
 
 - README: from zero to a first protected call. Deploy, register the contract on the Onboarding Portal,
