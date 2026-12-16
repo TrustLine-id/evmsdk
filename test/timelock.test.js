@@ -10,9 +10,14 @@ async function increaseTime(seconds) {
   await ethers.provider.send("evm_mine", []);
 }
 
+const sel = (sig) => ethers.id(sig).slice(0, 10);
+
+// `setValue` is allowed with the default delay (2 days) and a proof
+const setValueConfig = (target) => ({ target, selector: sel("setValue(uint256)"), delay: 2 * DAY, trustlineRequired: true });
+
 describe("TrustlinedTimelockController", function () {
   async function deploy({
-    configs = (target) => [],
+    configs = (target) => [setValueConfig(target)],
     minDelay = HOUR,
     defaultDelay = 2 * DAY,
     openExecution = false,
@@ -48,14 +53,66 @@ describe("TrustlinedTimelockController", function () {
   }
 
   const unpauseConfig = (target) => [
-    { target, selector: ethers.id("unpause()").slice(0, 10), delay: HOUR, trustlineRequired: false },
+    setValueConfig(target),
+    { target, selector: sel("unpause()"), delay: HOUR, trustlineRequired: false },
   ];
 
   function op(target, data, delay, salt = ethers.ZeroHash) {
     return [target, 0, data, ethers.ZeroHash, salt, delay];
   }
 
-  it("needs a Trustline proof and the default delay for an unconfigured operation", async function () {
+  it("refuses an operation that is not configured, even on the escape delay", async function () {
+    const { proposer, target, timelock } = await deploy({ configs: unpauseConfig });
+    const t = await target.getAddress();
+    const pause = new ethers.Interface(["function pause()"]).encodeFunctionData("pause");
+    const unpause = target.interface.encodeFunctionData("unpause");
+
+    await expect(timelock.getOperationRequirements(t, pause)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockOperationNotConfigured"
+    );
+    for (const delay of [2 * DAY, ESCAPE]) {
+      await expect(timelock.connect(proposer).schedule(...op(t, pause, delay))).to.be.revertedWithCustomError(
+        timelock,
+        "TimelockOperationNotConfigured"
+      );
+      await expect(
+        timelock.connect(proposer).scheduleBatch([t, t], [0, 0], [unpause, pause], ethers.ZeroHash, ethers.ZeroHash, delay)
+      ).to.be.revertedWithCustomError(timelock, "TimelockOperationNotConfigured");
+    }
+    // Plain transfers too (selector 0)
+    await expect(timelock.connect(proposer).schedule(...op(t, "0x", ESCAPE))).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockOperationNotConfigured"
+    );
+  });
+
+  it("allows an operation through the timelock, on the default delay, and takes it off the same way", async function () {
+    const { proposer, executor, target, timelock } = await deploy({ configs: () => [] });
+    const self = await timelock.getAddress();
+    const t = await target.getAddress();
+    const data = target.interface.encodeFunctionData("setValue", [5]);
+    const allow = timelock.interface.encodeFunctionData("setOperationConfig", [t, sel("setValue(uint256)"), HOUR, true]);
+    const disallow = timelock.interface.encodeFunctionData("clearOperationConfig", [t, sel("setValue(uint256)")]);
+
+    expect(await timelock.getOperationRequirements(self, allow)).to.deep.equal([BigInt(2 * DAY), true]);
+    await (await timelock.connect(proposer).schedule(...op(self, allow, 2 * DAY))).wait();
+    await increaseTime(2 * DAY);
+    await (await timelock.connect(executor).execute(...op(self, allow, 2 * DAY).slice(0, 5))).wait();
+    expect(await timelock.getOperationRequirements(t, data)).to.deep.equal([BigInt(HOUR), true]);
+
+    // Taking it off needs its current delay (at least the default delay, as any operation on the timelock)
+    expect(await timelock.getOperationRequirements(self, disallow)).to.deep.equal([BigInt(2 * DAY), true]);
+    await (await timelock.connect(proposer).schedule(...op(self, disallow, 2 * DAY))).wait();
+    await increaseTime(2 * DAY);
+    await (await timelock.connect(executor).execute(...op(self, disallow, 2 * DAY).slice(0, 5))).wait();
+    await expect(timelock.connect(proposer).schedule(...op(t, data, ESCAPE))).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockOperationNotConfigured"
+    );
+  });
+
+  it("needs a Trustline proof and its delay for a configured operation", async function () {
     const { proposer, executor, engine, target, timelock } = await deploy();
     const data = target.interface.encodeFunctionData("setValue", [42]);
     const t = await target.getAddress();
@@ -133,11 +190,11 @@ describe("TrustlinedTimelockController", function () {
 
   it("needs the current delay of an operation to reconfigure it", async function () {
     const { proposer, target, timelock } = await deploy({
-      configs: (t) => [{ target: t, selector: ethers.id("setValue(uint256)").slice(0, 10), delay: 7 * DAY, trustlineRequired: true }],
+      configs: (t) => [{ target: t, selector: sel("setValue(uint256)"), delay: 7 * DAY, trustlineRequired: true }],
     });
     const self = await timelock.getAddress();
     const t = await target.getAddress();
-    const lower = timelock.interface.encodeFunctionData("setOperationConfig", [t, ethers.id("setValue(uint256)").slice(0, 10), HOUR, false]);
+    const lower = timelock.interface.encodeFunctionData("setOperationConfig", [t, sel("setValue(uint256)"), HOUR, false]);
 
     expect(await timelock.getOperationRequirements(self, lower)).to.deep.equal([BigInt(7 * DAY), true]);
     await expect(timelock.connect(proposer).schedule(...op(self, lower, 2 * DAY))).to.be.revertedWithCustomError(
@@ -250,7 +307,7 @@ describe("TrustlinedTimelockController", function () {
     await (await timelock.connect(executor).execute(...op(self, raise, 2 * DAY).slice(0, 5))).wait();
     expect(await timelock.getMinDelay()).to.equal(BigInt(3 * DAY));
 
-    // Configured (1 hour), unconfigured (2 days) and self operations all wait 3 days now
+    // Operations configured with 1 hour or 2 days, and self operations, all wait 3 days now
     const unpause = target.interface.encodeFunctionData("unpause");
     const setValue = target.interface.encodeFunctionData("setValue", [1]);
     expect(await timelock.getOperationRequirements(t, unpause)).to.deep.equal([BigInt(3 * DAY), false]);
@@ -262,8 +319,8 @@ describe("TrustlinedTimelockController", function () {
     );
   });
 
-  it("schedules any operation without a proof on the escape delay, under the cancellers' veto", async function () {
-    const { proposer, executor, stranger, engine, target, timelock } = await deploy();
+  it("schedules any configured operation without a proof on the escape delay, under the cancellers' veto", async function () {
+    const { proposer, executor, stranger, engine, target, timelock } = await deploy({ configs: unpauseConfig });
     const t = await target.getAddress();
     const data = target.interface.encodeFunctionData("setValue", [9]);
     expect(await timelock.getEscapeDelay()).to.equal(BigInt(ESCAPE));
@@ -297,7 +354,7 @@ describe("TrustlinedTimelockController", function () {
 
   it("keeps a configured delay above the escape delay", async function () {
     const { proposer, engine, target, timelock } = await deploy({
-      configs: (t) => [{ target: t, selector: ethers.id("setValue(uint256)").slice(0, 10), delay: 2 * ESCAPE, trustlineRequired: true }],
+      configs: (t) => [{ target: t, selector: sel("setValue(uint256)"), delay: 2 * ESCAPE, trustlineRequired: true }],
     });
     const t = await target.getAddress();
     const data = target.interface.encodeFunctionData("setValue", [9]);
@@ -349,7 +406,6 @@ describe("TrustlinedTimelockController", function () {
   });
 
   describe("executeNow", function () {
-    const sel = (sig) => ethers.id(sig).slice(0, 10);
     // `setValue` acts at once, with a proof; `unpause` at once, without one
     const immediate = (target) => [
       { target, selector: sel("setValue(uint256)"), delay: 0, trustlineRequired: true },
@@ -385,7 +441,7 @@ describe("TrustlinedTimelockController", function () {
       const { proposer, target, timelock } = await deploy({
         configs: (t) => [{ target: t, selector: sel("unpause()"), delay: HOUR, trustlineRequired: false }],
         minDelay: 0,
-        defaultDelay: 0, // even when unconfigured operations need no delay
+        defaultDelay: 0, // even when operations on the timelock itself need no delay
         openExecution: true,
       });
       const t = await target.getAddress();
@@ -397,8 +453,10 @@ describe("TrustlinedTimelockController", function () {
         );
 
       await notImmediate(t, target.interface.encodeFunctionData("unpause")); // configured with a delay
-      await notImmediate(t, target.interface.encodeFunctionData("setValue", [1])); // unconfigured
       await notImmediate(self, timelock.interface.encodeFunctionData("setDefaultDelay", [0])); // the timelock itself
+      await expect(
+        timelock.connect(proposer).executeNow(t, 0, target.interface.encodeFunctionData("setValue", [1]))
+      ).to.be.revertedWithCustomError(timelock, "TimelockOperationNotConfigured");
     });
 
     it("refuses a zero delay while the floor is above zero", async function () {

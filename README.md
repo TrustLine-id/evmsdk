@@ -196,27 +196,27 @@ call:
 
 `TrustlinedTimelockController` is OpenZeppelin's `TimelockController` with Trustline on proposals. Give it the admin roles of your protected contracts and of their Validation Engine: their admin functions then need no `requireTrustline()` of their own (a timelock or a multisig could not obtain a proof as `msg.sender`), Trustline checks the **proposer** when an operation is scheduled, and the proof covers the whole `schedule` call (target, calldata, delay). Proposers must therefore be accounts that can authenticate with Trustline (EOAs).
 
-Each operation, identified by its target contract and function selector, has a delay and a Trustline requirement:
+The timelock acts only where it was set up to: an operation, identified by its target contract and function selector, can be scheduled only if it is configured, with a delay and a Trustline requirement. Operations on the timelock itself are always possible.
 
 | Operation | Delay | Trustline proof to schedule |
 |---|---|---|
-| Not configured | `getDefaultDelay()` | required |
 | Configured (`setOperationConfig`) | its own delay, at least `getMinDelay()` | as configured |
 | Configured with a zero delay, with `getMinDelay()` zero | none: `executeNow` runs it at once (see [Immediate operations](#immediate-operations)) | as configured |
 | On the timelock itself (roles, delays, configuration) | at least `getDefaultDelay()`, and at least the current delay of the operation being reconfigured (of the escape delay, for `setEscapeDelay`) | required, not configurable |
-| Any operation scheduled with at least `getEscapeDelay()` | as above | **not required** (escape hatch, see below) |
+| Any of the above, scheduled with at least `getEscapeDelay()` | as above | **not required** (escape hatch, see below) |
+| Not configured | **refused** (`TimelockOperationNotConfigured`), even on the escape delay | — |
 | `cancel` (proposers, cancellers), `execute` (executors, or anyone if `address(0)` is one) | — | never |
 
-A batch takes the longest delay of its calls and needs a proof if any call does, below the escape delay. Initial configurations are passed to the constructor; afterwards they change only through the timelock.
+A batch takes the longest delay of its calls and needs a proof if any call does, below the escape delay. The allowed operations are passed to the constructor; afterwards they change only through the timelock: allowing one takes the default delay, changing or removing one at least its current delay (`clearOperationConfig` removes it).
 
-Recommended configuration for a Validation Engine whose admin is the timelock (the engine's own `pause()` stays outside the timelock and outside Trustline, held by `PAUSER_ROLE` so that it can act at once):
+Recommended configuration for a Validation Engine whose admin is the timelock (the engine's own `pause()` stays outside the timelock and outside Trustline, held by `PAUSER_ROLE` so that it can act at once). List every function you may need, including the ones meant for repairs: allowing one later through the escape hatch adds the escape delay to the repair.
 
 | Engine operation | Delay | Trustline |
 |---|---|---|
-| `upgradeToAndCall`, `setValidationConfiguration`, `updateValidationRegistry`, `beginDefaultAdminTransfer`, `changeDefaultAdminDelay` | long (default) | yes |
-| `grantRole` | default | yes |
-| `revokeRole` | default | **no**: it only takes a role away, and must be possible while the engine is paused (see [Incident response](#incident-response)) |
-| `acceptDefaultAdminTransfer` | default | **no**: it only completes a transfer the current admin started |
+| `upgradeToAndCall`, `setValidationConfiguration`, `updateValidationRegistry`, `beginDefaultAdminTransfer`, `changeDefaultAdminDelay` | long (e.g. the default delay) | yes |
+| `grantRole` | the default delay | yes |
+| `revokeRole` | the default delay | **no**: it only takes a role away, and must be possible while the engine is paused (see [Incident response](#incident-response)) |
+| `acceptDefaultAdminTransfer` | the default delay | **no**: it only completes a transfer the current admin started |
 | `unpause()` | short | **no**: while the engine is paused it rejects every proof, so resuming must not need one |
 
 Constructor: `(minDelay, defaultDelay, escapeDelay, proposers, executors, cancellers, configs, logic, proxy, engineOwner)`, with `minDelay ≤ defaultDelay ≤ escapeDelay` (recommended escape delay: 7 days). Proposers can also cancel; `cancellers` can only cancel, e.g. a multisig that can veto any operation during its delay. To share the engine of the contracts it administers, pass it as `proxy` and deploy the timelock from the engine admin, together with those contracts and before the admin moves to the timelock (see [Using Existing Validation Engine Proxy](#using-existing-validation-engine-proxy)).
@@ -225,13 +225,13 @@ The timelock is its own admin, for good. Its settings (`setOperationConfig`, `cl
 
 ### Immediate operations
 
-`executeNow(target, value, data)` runs an operation configured with a zero delay right away, in one transaction, without scheduling it, and returns the call's return data: the same as scheduling it with a zero delay and executing it at once. It needs `getMinDelay()` to be zero and the operation to be configured with a zero delay; the caller must be a proposer, and an executor unless anyone can execute, with a Trustline proof if the operation requires one. Unconfigured operations and operations on the timelock itself are always scheduled. Cancellers cannot veto an immediate operation: configure a zero delay only for operations that must act at once.
+`executeNow(target, value, data)` runs an operation configured with a zero delay right away, in one transaction, without scheduling it, and returns the call's return data: the same as scheduling it with a zero delay and executing it at once. It needs `getMinDelay()` to be zero and the operation to be configured with a zero delay; the caller must be a proposer, and an executor unless anyone can execute, with a Trustline proof if the operation requires one. Operations on the timelock itself are always scheduled. Cancellers cannot veto an immediate operation: configure a zero delay only for operations that must act at once.
 
-The timelock can then stand in front of every role of a protected contract, as a [Trustline Firewall](#trustline-firewall) does, one timelock per role: on a vault, for example, a real delay for the owner's operations, and zero delays for the allocator's reallocations and the sentinel's emergency operations. Unlike a firewall's operators, the proposers and executors of a role change only through scheduled operations, under the cancellers' veto.
+The timelock can then stand in front of every role of a protected contract, as a [Trustline Firewall](#trustline-firewall) does, one timelock per role: on a vault, for example, a real delay for the owner's operations, and zero delays for the allocator's reallocations and the sentinel's emergency operations. Unlike a firewall, which forwards any function of its target, the timelock calls only the functions allowed for the role; and unlike a firewall's operators, the proposers and executors of a role change only through scheduled operations, under the cancellers' veto.
 
 ### Escape hatch
 
-The timelock relies on a Validation Engine, often the very one it administers. If that engine cannot validate proofs (it stays paused, its registry no longer trusts the oracle, a proposer can no longer authenticate), operations that need a proof could not be scheduled, including the ones that would repair it. A proposer can therefore schedule **any** operation without a proof with a delay of at least `getEscapeDelay()`. Cancellers can veto it like any other operation, and a delay configured above the escape delay still applies. Changing the escape delay (`setEscapeDelay`) needs at least the current escape delay; the default delay cannot exceed it.
+The timelock relies on a Validation Engine, often the very one it administers. If that engine cannot validate proofs (it stays paused, its registry no longer trusts the oracle, a proposer can no longer authenticate), operations that need a proof could not be scheduled, including the ones that would repair it. A proposer can therefore schedule any allowed operation, or any operation on the timelock itself (allowing another one, for example), without a proof with a delay of at least `getEscapeDelay()`. Cancellers can veto it like any other operation, and a delay configured above the escape delay still applies. Changing the escape delay (`setEscapeDelay`) needs at least the current escape delay; the default delay cannot exceed it.
 
 ### Registering the timelock with Trustline
 

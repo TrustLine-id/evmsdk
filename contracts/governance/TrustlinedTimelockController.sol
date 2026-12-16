@@ -8,21 +8,23 @@ import {Trustlined} from "../Trustlined.sol";
 /// @title Trustline-protected timelock
 /// @author Trustline
 /// @notice OpenZeppelin `TimelockController` whose proposals need a Trustline proof, with a delay and a Trustline
-///         requirement configured per operation (target contract + function selector).
+///         requirement configured per operation (target contract + function selector). Only configured operations,
+///         and operations on the timelock itself, can be scheduled.
 /// @dev Meant to hold the admin roles of Trustline-protected contracts (and of their Validation Engine), so that
 ///      their admin functions no longer call `requireTrustline()` themselves: Trustline checks the proposer when an
 ///      operation is scheduled, and the proof covers the whole `schedule` calldata (target, value, data, delay...).
 ///      Proposers are therefore accounts that can authenticate with Trustline (EOAs), not multisig contracts.
 /// @dev Delays:
 ///      - `getMinDelay()` (OpenZeppelin) is the floor: no operation can be scheduled with a shorter delay.
-///      - `getDefaultDelay()` applies to every operation without a configuration, and to every operation on the
-///        timelock itself.
-///      - `setOperationConfig` sets a delay (at least the floor) and whether a Trustline proof is required for one
-///        function of one target, e.g. a short delay and no proof for `unpause()` on a Validation Engine.
+///      - `getDefaultDelay()` applies to every operation on the timelock itself, including adding an operation.
+///      - `setOperationConfig` allows one function of one target, with a delay (at least the floor) and whether a
+///        Trustline proof is required, e.g. a short delay and no proof for `unpause()` on a Validation Engine. Any
+///        other operation is refused, even on the escape delay: the timelock acts only where it was set up to.
 ///      - `getEscapeDelay()` (at least the default delay, e.g. 7 days): an operation scheduled with at least this
 ///        delay needs no Trustline proof. The timelock relies on a Validation Engine it may administer itself: if
 ///        that engine stays paused or cannot validate proofs, proposers can still repair it, or change anything
-///        else, on this longer delay, which cancellers can veto as usual.
+///        else the timelock allows (including what it allows), on this longer delay, which cancellers can veto as
+///        usual.
 ///      - `executeNow` runs an operation configured with a zero delay right away, without scheduling it (when
 ///        `getMinDelay()` is zero too), so that the timelock can also stand in front of roles that act at once, as a
 ///        Trustline firewall does.
@@ -71,15 +73,17 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     error TimelockInvalidEscapeDelay(uint256 escapeDelay, uint256 defaultDelay);
     error TimelockAdminRoleLocked();
     error TimelockOperationNotImmediate(address target, bytes4 selector);
+    error TimelockOperationNotConfigured(address target, bytes4 selector);
 
     /// @param minDelay Floor for every operation (OpenZeppelin `minDelay`).
-    /// @param defaultDelay Delay of unconfigured operations and of operations on the timelock itself; at least `minDelay`.
+    /// @param defaultDelay Delay of operations on the timelock itself; at least `minDelay`.
     /// @param escapeDelay From this delay on, scheduling needs no Trustline proof; at least `defaultDelay` (e.g. 7 days).
     /// @param proposers Accounts allowed to schedule (and cancel) operations; they must be able to authenticate with Trustline.
     /// @param executors Accounts allowed to execute ready operations (`address(0)` lets anyone execute).
     /// @param cancellers Accounts allowed to cancel only, besides the proposers: e.g. a multisig that can veto any
     ///        operation during its delay.
-    /// @param configs Initial per-operation configurations (e.g. `unpause()` on the Validation Engine).
+    /// @param configs The operations the timelock allows at first, each with its delay and Trustline requirement (e.g.
+    ///        the admin functions of a Validation Engine, `unpause()` among them).
     /// @param trustlineValidationEngineLogic See `Trustlined`.
     /// @param trustlineValidationEngineProxy See `Trustlined`. To share the protected contracts' engine, pass it here
     ///        and deploy the timelock from the engine admin, before the admin moves to this timelock.
@@ -115,7 +119,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
 
     // ---------- Views ----------
 
-    /// @notice Delay of unconfigured operations and of operations on the timelock itself.
+    /// @notice Delay of operations on the timelock itself.
     function getDefaultDelay() public view returns (uint256) {
         return _defaultDelay;
     }
@@ -125,7 +129,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         return _escapeDelay;
     }
 
-    /// @notice Configuration of `selector` on `target`; `configured` is false when the defaults apply.
+    /// @notice Configuration of `selector` on `target`; `configured` is false when the operation is not allowed.
     function getOperationConfig(address target, bytes4 selector)
         public
         view
@@ -137,6 +141,8 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
 
     /// @notice Minimum delay and Trustline requirement to schedule a call of `data` on `target`, below the escape
     ///         delay. With at least `max(delay, getEscapeDelay())`, no Trustline proof is needed.
+    /// @dev Reverts with `TimelockOperationNotConfigured` if the operation is neither configured nor on the timelock
+    ///      itself.
     function getOperationRequirements(address target, bytes calldata data)
         public
         view
@@ -156,7 +162,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
             return (_atLeastMinDelay(delay), true);
         }
         StoredConfig memory config = _configs[target][selector];
-        if (!config.configured) return (_atLeastMinDelay(_defaultDelay), true);
+        if (!config.configured) revert TimelockOperationNotConfigured(target, selector);
         return (_atLeastMinDelay(config.delay), config.trustlineRequired);
     }
 
@@ -208,8 +214,8 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     ///         with a zero delay and `getMinDelay()` is zero: the same as scheduling it with a zero delay and
     ///         executing it at once, in one transaction. Returns the call's return data.
     /// @dev The caller must be a proposer, and an executor unless anyone can execute. It needs a Trustline proof if
-    ///      the operation requires one, as for scheduling it. Unconfigured operations and operations on the timelock
-    ///      itself must always be scheduled.
+    ///      the operation requires one, as for scheduling it. Operations on the timelock itself must always be
+    ///      scheduled.
     function executeNow(address target, uint256 value, bytes calldata data)
         public
         payable
@@ -219,9 +225,8 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         returns (bytes memory)
     {
         bytes4 selector = _selector(data);
-        (bool configured,,) = getOperationConfig(target, selector);
         (uint256 requiredDelay, bool trustlineRequired) = getOperationRequirements(target, data);
-        if (!configured || requiredDelay != 0) revert TimelockOperationNotImmediate(target, selector);
+        if (target == address(this) || requiredDelay != 0) revert TimelockOperationNotImmediate(target, selector);
         if (trustlineRequired && _escapeDelay > 0) requireTrustline();
         (bool success, bytes memory result) = target.call{value: value}(data);
         Address.verifyCallResult(success, result);
@@ -231,14 +236,14 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
 
     // ---------- Self-administration (through the timelock only) ----------
 
-    /// @notice Sets the delay and Trustline requirement of `selector` on `target`.
+    /// @notice Allows `selector` on `target`, or changes its delay and Trustline requirement.
     /// @dev Only through the timelock. Operations on the timelock itself cannot be configured.
     function setOperationConfig(address target, bytes4 selector, uint256 delay, bool trustlineRequired) external {
         _onlySelf();
         _setOperationConfig(target, selector, delay, trustlineRequired);
     }
 
-    /// @notice Puts `selector` on `target` back to the defaults (default delay, Trustline required).
+    /// @notice Takes `selector` on `target` off the allowed operations: it can no longer be scheduled.
     /// @dev Only through the timelock.
     function clearOperationConfig(address target, bytes4 selector) external {
         _onlySelf();
@@ -246,7 +251,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         emit OperationConfigCleared(target, selector);
     }
 
-    /// @notice Sets the delay of unconfigured operations and of operations on the timelock itself.
+    /// @notice Sets the delay of operations on the timelock itself.
     /// @dev Only through the timelock; at least `getMinDelay()`, at most `getEscapeDelay()`.
     function setDefaultDelay(uint256 newDelay) external {
         _onlySelf();
@@ -289,6 +294,8 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         emit OperationConfigChange(target, selector, delay, trustlineRequired);
     }
 
+    /// @dev Current delay of an operation; the default delay for one not allowed yet, so that adding it is an
+    ///      operation on the timelock like any other.
     function _delayOf(address target, bytes4 selector) private view returns (uint256) {
         StoredConfig memory config = _configs[target][selector];
         return config.configured ? config.delay : _defaultDelay;

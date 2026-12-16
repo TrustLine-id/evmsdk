@@ -12,12 +12,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `TrustlinedTimelockController.executeNow(target, value, data)`: runs an operation configured with
   a zero delay right away, in one transaction, and returns its return data, when `getMinDelay()` is
   zero. The caller must be a proposer, and an executor unless anyone can execute, with a Trustline
-  proof if the operation requires one; unconfigured operations and operations on the timelock itself
-  are always scheduled. Event `CallExecutedNow`, error `TimelockOperationNotImmediate`. The timelock
-  can then stand in front of roles that act at once, as a `TrustlineFirewall` does.
+  proof if the operation requires one; operations on the timelock itself are always scheduled.
+  Event `CallExecutedNow`, error `TimelockOperationNotImmediate`. The timelock can then stand in
+  front of roles that act at once, as a `TrustlineFirewall` does.
 
 ### Changed
 
+- **Breaking:** `TrustlinedTimelockController` acts only where it was set up to: an operation (target +
+  selector) can be scheduled, or run with `executeNow`, only if it is configured; any other operation
+  reverts with `TimelockOperationNotConfigured`, even on the escape delay. Operations on the timelock
+  itself are always possible: allowing an operation (`setOperationConfig`) takes the default delay,
+  and `clearOperationConfig` removes one. `getDefaultDelay()` is now the delay of operations on the
+  timelock itself. Before, any unconfigured operation could be scheduled on the default delay with
+  a proof, so the timelock could call any contract. **Migration:** pass every operation the
+  timelock must perform in `configs`, including the Validation Engine's admin functions kept for
+  repairs, and plain transfers (selector `0x00000000`) if it sends value.
 - **Breaking:** `TrustlinedTimelockController` is its own admin, for good. Its constructor takes
   `cancellers` (accounts that can only cancel, e.g. a multisig) in place of `admin`:
   `(minDelay, defaultDelay, escapeDelay, proposers, executors, cancellers, configs, logic, proxy,
