@@ -162,6 +162,36 @@ contract MyDapp is Initializable, TrustlinedUpgradeable {
 contract MyFacet is Trustlined { ... }  // when used as an EIP-2535 delegatecall facet
 ```
 
+## From zero to a first protected call
+
+`requireTrustline()` reverts until Trustline has published a proof for that exact call. Four steps get
+you there:
+
+1. **Deploy your contract** with the Validation Engine logic address of your chain, from the
+   [Supported Blockchains](https://dev.trustline.id/implementation-list) page, and `address(0)` as the
+   proxy: a new engine is deployed with it (see
+   [Deploying New Validation Engine Proxy](#deploying-new-validation-engine-proxy)).
+2. **Register it** on the [Onboarding Portal](https://onboarding.trustline.id): its chain, its address
+   (with a Trustline Firewall, the firewall's), its Validation Engine (`validationEngine()`), and the
+   policies mapped to its protected functions.
+3. **Copy the client id** of your Onboarding Portal account: one for the account, whatever the number
+   of dApps and contracts it registers.
+4. **In your frontend**, call `trustline.validate()` of the [WebSDK](https://github.com/TrustLine-id/websdk)
+   with that client id, right before the transaction. When the action is approved, it publishes the
+   proof on chain. Then send the transaction with the same sender, contract, value, function and
+   arguments.
+
+If the call reverts with `Transaction requires valid oracle approval`, there is no proof for that exact
+call:
+
+- the contract is not registered, or the function has no policy;
+- `validate()` was not called, or the action was not approved;
+- the transaction differs from what was validated: sender, value, function or an argument;
+- the proof expired, or an earlier call already used it: each proof covers one call.
+
+`Transaction involves sanctioned addresses` means that the sender, or an address passed to
+`requireTrustline`, is sanctioned.
+
 ## Trustline-protected timelock
 
 `TrustlinedTimelockController` is OpenZeppelin's `TimelockController` with Trustline on proposals. Give it the admin roles of your protected contracts and of their Validation Engine: their admin functions then need no `requireTrustline()` of their own (a timelock or a multisig could not obtain a proof as `msg.sender`), Trustline checks the **proposer** when an operation is scheduled, and the proof covers the whole `schedule` call (target, calldata, delay). Proposers must therefore be accounts that can authenticate with Trustline (EOAs).
