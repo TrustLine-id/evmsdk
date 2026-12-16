@@ -2,6 +2,7 @@
 pragma solidity ^0.8;
 
 import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
+import {Address} from "@openzeppelin/contracts/utils/Address.sol";
 import {Trustlined} from "../Trustlined.sol";
 
 /// @title Trustline-protected timelock
@@ -22,6 +23,9 @@ import {Trustlined} from "../Trustlined.sol";
 ///        delay needs no Trustline proof. The timelock relies on a Validation Engine it may administer itself: if
 ///        that engine stays paused or cannot validate proofs, proposers can still repair it, or change anything
 ///        else, on this longer delay, which cancellers can veto as usual.
+///      - `executeNow` runs an operation configured with a zero delay right away, without scheduling it (when
+///        `getMinDelay()` is zero too), so that the timelock can also stand in front of roles that act at once, as a
+///        Trustline firewall does.
 /// @dev Safety rules:
 ///      - Operations on the timelock itself (roles, delays, configuration) need a Trustline proof (below the escape
 ///        delay) and at least the default delay; they cannot be configured.
@@ -58,6 +62,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     event EscapeDelayChange(uint256 oldDuration, uint256 newDuration);
     event OperationConfigChange(address indexed target, bytes4 indexed selector, uint256 delay, bool trustlineRequired);
     event OperationConfigCleared(address indexed target, bytes4 indexed selector);
+    event CallExecutedNow(address indexed target, uint256 value, bytes data);
 
     error TimelockUnauthorizedSelfCall(address caller);
     error TimelockInvalidDefaultDelay(uint256 defaultDelay, uint256 minDelay);
@@ -65,6 +70,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     error TimelockDelayTooShort(uint256 delay, uint256 requiredDelay);
     error TimelockInvalidEscapeDelay(uint256 escapeDelay, uint256 defaultDelay);
     error TimelockAdminRoleLocked();
+    error TimelockOperationNotImmediate(address target, bytes4 selector);
 
     /// @param minDelay Floor for every operation (OpenZeppelin `minDelay`).
     /// @param defaultDelay Delay of unconfigured operations and of operations on the timelock itself; at least `minDelay`.
@@ -194,6 +200,33 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         if (delay < requiredDelay) revert TimelockDelayTooShort(delay, requiredDelay);
         if (trustlineRequired && delay < _escapeDelay) requireTrustline();
         super.scheduleBatch(targets, values, payloads, predecessor, salt, delay);
+    }
+
+    // ---------- Immediate execution ----------
+
+    /// @notice Runs a call of `data` on `target` right away, without scheduling it, if the operation is configured
+    ///         with a zero delay and `getMinDelay()` is zero: the same as scheduling it with a zero delay and
+    ///         executing it at once, in one transaction. Returns the call's return data.
+    /// @dev The caller must be a proposer, and an executor unless anyone can execute. It needs a Trustline proof if
+    ///      the operation requires one, as for scheduling it. Unconfigured operations and operations on the timelock
+    ///      itself must always be scheduled.
+    function executeNow(address target, uint256 value, bytes calldata data)
+        public
+        payable
+        virtual
+        onlyRole(PROPOSER_ROLE)
+        onlyRoleOrOpenRole(EXECUTOR_ROLE)
+        returns (bytes memory)
+    {
+        bytes4 selector = _selector(data);
+        (bool configured,,) = getOperationConfig(target, selector);
+        (uint256 requiredDelay, bool trustlineRequired) = getOperationRequirements(target, data);
+        if (!configured || requiredDelay != 0) revert TimelockOperationNotImmediate(target, selector);
+        if (trustlineRequired && _escapeDelay > 0) requireTrustline();
+        (bool success, bytes memory result) = target.call{value: value}(data);
+        Address.verifyCallResult(success, result);
+        emit CallExecutedNow(target, value, data);
+        return result;
     }
 
     // ---------- Self-administration (through the timelock only) ----------

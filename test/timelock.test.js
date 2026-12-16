@@ -11,7 +11,12 @@ async function increaseTime(seconds) {
 }
 
 describe("TrustlinedTimelockController", function () {
-  async function deploy({ configs = (target) => [] } = {}) {
+  async function deploy({
+    configs = (target) => [],
+    minDelay = HOUR,
+    defaultDelay = 2 * DAY,
+    openExecution = false,
+  } = {}) {
     const [deployer, proposer, executor, stranger, canceller] = await ethers.getSigners();
 
     const engine = await (await ethers.getContractFactory("MockValidationEngine")).deploy();
@@ -25,11 +30,11 @@ describe("TrustlinedTimelockController", function () {
     await target.waitForDeployment();
 
     const timelock = await (await ethers.getContractFactory("TrustlinedTimelockController")).deploy(
-      HOUR, // floor
-      2 * DAY, // default
+      minDelay, // floor
+      defaultDelay, // default
       ESCAPE, // no proof needed from this delay on
       [proposer.address],
-      [executor.address],
+      [openExecution ? ethers.ZeroAddress : executor.address],
       [canceller.address],
       configs(await target.getAddress()),
       ethers.ZeroAddress,
@@ -341,5 +346,94 @@ describe("TrustlinedTimelockController", function () {
     await increaseTime(ESCAPE);
     await (await timelock.connect(executor).execute(...op(self, shorter, ESCAPE).slice(0, 5))).wait();
     expect(await timelock.getEscapeDelay()).to.equal(BigInt(2 * DAY));
+  });
+
+  describe("executeNow", function () {
+    const sel = (sig) => ethers.id(sig).slice(0, 10);
+    // `setValue` acts at once, with a proof; `unpause` at once, without one
+    const immediate = (target) => [
+      { target, selector: sel("setValue(uint256)"), delay: 0, trustlineRequired: true },
+      { target, selector: sel("unpause()"), delay: 0, trustlineRequired: false },
+    ];
+
+    it("runs an operation configured with a zero delay right away, with a proof", async function () {
+      const { proposer, engine, target, timelock } = await deploy({
+        configs: immediate,
+        minDelay: 0,
+        openExecution: true,
+      });
+      const t = await target.getAddress();
+      const data = target.interface.encodeFunctionData("setValue", [42]);
+
+      await (await engine.setShouldPass(false)).wait();
+      await expect(timelock.connect(proposer).executeNow(t, 0, data)).to.be.revertedWith("Not compliant");
+      expect(await target.value()).to.equal(0n);
+
+      await (await engine.setShouldPass(true)).wait();
+      await expect(timelock.connect(proposer).executeNow(t, 0, data))
+        .to.emit(timelock, "CallExecutedNow")
+        .withArgs(t, 0, data);
+      expect(await target.value()).to.equal(42n);
+
+      // Configured without a proof
+      await (await engine.setShouldPass(false)).wait();
+      await (await timelock.connect(proposer).executeNow(t, 0, target.interface.encodeFunctionData("unpause"))).wait();
+      expect(await target.paused()).to.equal(false);
+    });
+
+    it("refuses operations that must be scheduled", async function () {
+      const { proposer, target, timelock } = await deploy({
+        configs: (t) => [{ target: t, selector: sel("unpause()"), delay: HOUR, trustlineRequired: false }],
+        minDelay: 0,
+        defaultDelay: 0, // even when unconfigured operations need no delay
+        openExecution: true,
+      });
+      const t = await target.getAddress();
+      const self = await timelock.getAddress();
+      const notImmediate = (to, data) =>
+        expect(timelock.connect(proposer).executeNow(to, 0, data)).to.be.revertedWithCustomError(
+          timelock,
+          "TimelockOperationNotImmediate"
+        );
+
+      await notImmediate(t, target.interface.encodeFunctionData("unpause")); // configured with a delay
+      await notImmediate(t, target.interface.encodeFunctionData("setValue", [1])); // unconfigured
+      await notImmediate(self, timelock.interface.encodeFunctionData("setDefaultDelay", [0])); // the timelock itself
+    });
+
+    it("refuses a zero delay while the floor is above zero", async function () {
+      const { proposer, target, timelock } = await deploy({ configs: immediate, openExecution: true });
+      const data = target.interface.encodeFunctionData("unpause");
+      await expect(
+        timelock.connect(proposer).executeNow(await target.getAddress(), 0, data)
+      ).to.be.revertedWithCustomError(timelock, "TimelockOperationNotImmediate");
+    });
+
+    it("needs a proposer, who must also be an executor when executors are set", async function () {
+      const open = await deploy({ configs: immediate, minDelay: 0, openExecution: true });
+      const data = open.target.interface.encodeFunctionData("unpause");
+      for (const account of [open.stranger, open.canceller]) {
+        await expect(
+          open.timelock.connect(account).executeNow(await open.target.getAddress(), 0, data)
+        ).to.be.revertedWithCustomError(open.timelock, "AccessControlUnauthorizedAccount");
+      }
+
+      const closed = await deploy({ configs: immediate, minDelay: 0 });
+      const t = await closed.target.getAddress();
+      for (const account of [closed.proposer, closed.executor]) {
+        await expect(closed.timelock.connect(account).executeNow(t, 0, data)).to.be.revertedWithCustomError(
+          closed.timelock,
+          "AccessControlUnauthorizedAccount"
+        );
+      }
+      const executorRole = await closed.timelock.EXECUTOR_ROLE();
+      const grant = closed.timelock.interface.encodeFunctionData("grantRole", [executorRole, closed.proposer.address]);
+      const self = await closed.timelock.getAddress();
+      await (await closed.timelock.connect(closed.proposer).schedule(...op(self, grant, 2 * DAY))).wait();
+      await increaseTime(2 * DAY);
+      await (await closed.timelock.connect(closed.executor).execute(...op(self, grant, 2 * DAY).slice(0, 5))).wait();
+      await (await closed.timelock.connect(closed.proposer).executeNow(t, 0, data)).wait();
+      expect(await closed.target.paused()).to.equal(false);
+    });
   });
 });

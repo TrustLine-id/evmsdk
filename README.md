@@ -202,6 +202,7 @@ Each operation, identified by its target contract and function selector, has a d
 |---|---|---|
 | Not configured | `getDefaultDelay()` | required |
 | Configured (`setOperationConfig`) | its own delay, at least `getMinDelay()` | as configured |
+| Configured with a zero delay, with `getMinDelay()` zero | none: `executeNow` runs it at once (see [Immediate operations](#immediate-operations)) | as configured |
 | On the timelock itself (roles, delays, configuration) | at least `getDefaultDelay()`, and at least the current delay of the operation being reconfigured (of the escape delay, for `setEscapeDelay`) | required, not configurable |
 | Any operation scheduled with at least `getEscapeDelay()` | as above | **not required** (escape hatch, see below) |
 | `cancel` (proposers, cancellers), `execute` (executors, or anyone if `address(0)` is one) | — | never |
@@ -222,13 +223,19 @@ Constructor: `(minDelay, defaultDelay, escapeDelay, proposers, executors, cancel
 
 The timelock is its own admin, for good. Its settings (`setOperationConfig`, `clearOperationConfig`, `setDefaultDelay`, `setEscapeDelay`, `updateDelay`) can only be called by the timelock itself, so only a ready operation can change them. `DEFAULT_ADMIN_ROLE` is never granted to another account and the timelock never loses it (`grantRole`, `revokeRole` and `renounceRole` on it revert with `TimelockAdminRoleLocked`), so roles too change only through scheduled operations. Otherwise one operation on the default delay could hand the admin role to an outside account, which could then change roles at once, for example remove every canceller.
 
+### Immediate operations
+
+`executeNow(target, value, data)` runs an operation configured with a zero delay right away, in one transaction, without scheduling it, and returns the call's return data: the same as scheduling it with a zero delay and executing it at once. It needs `getMinDelay()` to be zero and the operation to be configured with a zero delay; the caller must be a proposer, and an executor unless anyone can execute, with a Trustline proof if the operation requires one. Unconfigured operations and operations on the timelock itself are always scheduled. Cancellers cannot veto an immediate operation: configure a zero delay only for operations that must act at once.
+
+The timelock can then stand in front of every role of a protected contract, as a [Trustline Firewall](#trustline-firewall) does, one timelock per role: on a vault, for example, a real delay for the owner's operations, and zero delays for the allocator's reallocations and the sentinel's emergency operations. Unlike a firewall's operators, the proposers and executors of a role change only through scheduled operations, under the cancellers' veto.
+
 ### Escape hatch
 
 The timelock relies on a Validation Engine, often the very one it administers. If that engine cannot validate proofs (it stays paused, its registry no longer trusts the oracle, a proposer can no longer authenticate), operations that need a proof could not be scheduled, including the ones that would repair it. A proposer can therefore schedule **any** operation without a proof with a delay of at least `getEscapeDelay()`. Cancellers can veto it like any other operation, and a delay configured above the escape delay still applies. Changing the escape delay (`setEscapeDelay`) needs at least the current escape delay; the default delay cannot exceed it.
 
 ### Registering the timelock with Trustline
 
-The timelock is a protected contract like any other: its `schedule` and `scheduleBatch` ask Trustline for a proof for the proposer. Register it on [onboarding.trustline.id](https://onboarding.trustline.id), which does this for you if you wish: its address on your chain, its Validation Engine, and a policy for `schedule` and `scheduleBatch` (value 0), e.g. "the proposer is a known member of the team". The proof covers the whole call, so the policy sees the targets and their calldata. Until it is registered, Trustline refuses every proof for it: only operations configured without a proof, and the escape hatch, can be scheduled.
+The timelock is a protected contract like any other: its `schedule`, `scheduleBatch` and `executeNow` ask Trustline for a proof for the proposer. Register it on [onboarding.trustline.id](https://onboarding.trustline.id), which does this for you if you wish: its address on your chain, its Validation Engine, and a policy for `schedule`, `scheduleBatch` and `executeNow`, e.g. "the proposer is a known member of the team". The proof covers the whole call, so the policy sees the targets and their calldata. Until it is registered, Trustline refuses every proof for it: only operations configured without a proof, and the escape hatch, can be scheduled.
 
 ### Incident response
 
@@ -410,7 +417,7 @@ A complete example that ensures all payments are compliant. See the [PaymentForw
 
 Generic intermediary for protecting an **existing contract** without embedding Trustline in every method. Callers invoke the firewall; it runs `requireTrustline()`, then forwards calldata and value to a fixed **target** with a regular `call`. The target executes in its own context and sees `msg.sender` as the firewall address.
 
-Typical setup: grant each firewall the privileged role it protects on the target (e.g. owner, curator, allocator), then route operations through that firewall instead of calling the target directly. When the protocol has several distinct roles, deploy **one firewall per role**, each with its own operators.
+Typical setup: grant each firewall the privileged role it protects on the target (e.g. owner, curator, allocator), then route operations through that firewall instead of calling the target directly. When the protocol has several distinct roles, deploy **one firewall per role**, each with its own operators. To give a role delays, cancellers or an escape hatch as well, put a [Trustline-protected timelock](#immediate-operations) in front of it instead.
 
 #### Access model
 
