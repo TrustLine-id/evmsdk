@@ -46,6 +46,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   itself. **Migration:** pass the cancellers instead of `address(0)`; an external admin is no
   longer possible.
 
+- **Breaking:** the default delay of `TrustlinedTimelockController` is at least 1 day
+  (`MIN_DEFAULT_DELAY`), at deployment and in `setDefaultDelay` (`TimelockInvalidDefaultDelay`).
+  Before, one operation could set it to zero, after which roles, delays and allowed operations
+  changed at once, and the cancellers could no longer veto anything. The escape delay, at least the
+  default delay, can no longer be zero either, which made every proof optional. **Migration:** pass
+  a `defaultDelay` of at least 1 day; operations that must act faster get their own delay in
+  `configs`.
+
 ### Documentation
 
 - README: from zero to a first protected call. Deploy, register the contract on the Onboarding Portal,

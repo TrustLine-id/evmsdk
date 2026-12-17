@@ -19,7 +19,9 @@ import {Trustlined} from "../Trustlined.sol";
 ///      replaces the firewall, with the role it holds on the target.
 /// @dev Delays:
 ///      - `getMinDelay()` (OpenZeppelin) is the floor: no operation can be scheduled with a shorter delay.
-///      - `getDefaultDelay()` applies to every operation on the timelock itself, including adding an operation.
+///      - `getDefaultDelay()` (at least 1 day) applies to every operation on the timelock itself, including adding an
+///        operation. It can never be shorter, so that cancellers always have the time to veto a change of roles or
+///        delays: otherwise one operation could set it to zero, and the next ones would act at once.
 ///      - `setOperationConfig` allows one function of one target, with a delay (at least the floor) and whether a
 ///        Trustline proof is required, e.g. a short delay and no proof for `unpause` on a Validation Engine. Any
 ///        other operation is refused, even on the escape delay: the timelock acts only where it was set up to.
@@ -63,6 +65,10 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         uint256 delay;
     }
 
+    /// @notice Shortest default delay, at deployment and afterwards: the time cancellers always have to veto an operation
+    ///         on the timelock itself.
+    uint256 public constant MIN_DEFAULT_DELAY = 1 days;
+
     /// @notice Shortest grace period: below, operations could expire before anyone executes them, including the one
     ///         that would lengthen it.
     uint256 public constant MIN_GRACE_PERIOD = 7 days;
@@ -91,7 +97,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     error TimelockOperationNotConfigured(address target, bytes4 selector);
 
     /// @param minDelay Floor for every operation (OpenZeppelin `minDelay`).
-    /// @param defaultDelay Delay of operations on the timelock itself; at least `minDelay`.
+    /// @param defaultDelay Delay of operations on the timelock itself; at least `MIN_DEFAULT_DELAY` and `minDelay` (e.g. 2 days).
     /// @param escapeDelay From this delay on, scheduling needs no Trustline proof; at least `defaultDelay` (e.g. 7 days).
     /// @param gracePeriod Time a ready operation can still be executed before it expires; at least `MIN_GRACE_PERIOD`
     ///        (e.g. 30 days).
@@ -124,9 +130,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         for (uint256 i = 0; i < cancellers.length; ++i) {
             _grantRole(CANCELLER_ROLE, cancellers[i]);
         }
-        if (defaultDelay < minDelay) revert TimelockInvalidDefaultDelay(defaultDelay, minDelay);
-        _defaultDelay = defaultDelay;
-        emit DefaultDelayChange(0, defaultDelay);
+        _setDefaultDelay(defaultDelay);
         if (escapeDelay < defaultDelay) revert TimelockInvalidEscapeDelay(escapeDelay, defaultDelay);
         _escapeDelay = escapeDelay;
         emit EscapeDelayChange(0, escapeDelay);
@@ -258,7 +262,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     ///         executing it at once, in one transaction. Returns the call's return data.
     /// @dev The caller must be a proposer, and an executor unless anyone can execute. It needs a Trustline proof if
     ///      the operation requires one, as for scheduling it. Operations on the timelock itself must always be
-    ///      scheduled.
+    ///      scheduled: their delay is never zero (`MIN_DEFAULT_DELAY`).
     function executeNow(address target, uint256 value, bytes calldata data)
         public
         payable
@@ -269,8 +273,8 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     {
         bytes4 selector = _selector(data);
         (uint256 requiredDelay, bool trustlineRequired) = getOperationRequirements(target, data);
-        if (target == address(this) || requiredDelay != 0) revert TimelockOperationNotImmediate(target, selector);
-        if (trustlineRequired && _escapeDelay > 0) requireTrustline();
+        if (requiredDelay != 0) revert TimelockOperationNotImmediate(target, selector);
+        if (trustlineRequired) requireTrustline();
         (bool success, bytes memory result) = target.call{value: value}(data);
         Address.verifyCallResult(success, result);
         emit CallExecutedNow(target, value, data);
@@ -295,13 +299,11 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     }
 
     /// @notice Sets the delay of operations on the timelock itself.
-    /// @dev Only through the timelock; at least `getMinDelay()`, at most `getEscapeDelay()`.
+    /// @dev Only through the timelock; at least `MIN_DEFAULT_DELAY` and `getMinDelay()`, at most `getEscapeDelay()`.
     function setDefaultDelay(uint256 newDelay) external {
         _onlySelf();
-        if (newDelay < getMinDelay()) revert TimelockInvalidDefaultDelay(newDelay, getMinDelay());
         if (newDelay > _escapeDelay) revert TimelockInvalidEscapeDelay(_escapeDelay, newDelay);
-        emit DefaultDelayChange(_defaultDelay, newDelay);
-        _defaultDelay = newDelay;
+        _setDefaultDelay(newDelay);
     }
 
     /// @notice Sets the delay from which scheduling needs no Trustline proof.
@@ -342,6 +344,13 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         if (target == address(this)) revert TimelockSelfOperationNotConfigurable();
         _configs[target][selector] = StoredConfig({configured: true, trustlineRequired: trustlineRequired, delay: delay});
         emit OperationConfigChange(target, selector, delay, trustlineRequired);
+    }
+
+    function _setDefaultDelay(uint256 newDelay) private {
+        uint256 shortest = _atLeastMinDelay(MIN_DEFAULT_DELAY);
+        if (newDelay < shortest) revert TimelockInvalidDefaultDelay(newDelay, shortest);
+        emit DefaultDelayChange(_defaultDelay, newDelay);
+        _defaultDelay = newDelay;
     }
 
     function _setGracePeriod(uint256 newPeriod) private {
