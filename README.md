@@ -220,9 +220,10 @@ Recommended configuration for a Validation Engine whose admin is the timelock (t
 | Engine operation | Delay | Trustline |
 |---|---|---|
 | `upgradeToAndCall`, `setValidationConfiguration`, `updateValidationRegistry`, `beginDefaultAdminTransfer`, `changeDefaultAdminDelay` | long (e.g. the default delay) | yes |
-| `grantRole` | the default delay | yes |
+| `grantRole`, `rollbackDefaultAdminDelay` | the default delay | yes |
 | `revokeRole` | the default delay | **no**: it only takes a role away, and must be possible while the engine is paused (see [Incident response](#incident-response)) |
 | `acceptDefaultAdminTransfer` | the default delay | **no**: it only completes a transfer the current admin started |
+| `cancelDefaultAdminTransfer` | short, below the engine's admin transfer delay (3 days initially), or it comes too late | **no**: it only drops a pending transfer, and must be possible while the engine is paused, as accepting the transfer is |
 | `unpause(uint256)` | short | **no**: while the engine is paused it rejects every proof, so resuming must not need one |
 
 Constructor: `(minDelay, defaultDelay, escapeDelay, gracePeriod, proposers, executors, cancellers, configs, logic, proxy, engineOwner)`, with `minDelay ≤ defaultDelay ≤ escapeDelay` and a default delay of at least 1 day (recommended escape delay: 7 days; grace period: 30 days). Proposers can also cancel; `cancellers` can only cancel, e.g. a multisig that can veto any operation during its delay. To share the engine of the contracts it administers, pass it as `proxy` and deploy the timelock from the engine admin, together with those contracts and before the admin moves to the timelock (see [Using Existing Validation Engine Proxy](#using-existing-validation-engine-proxy)).
