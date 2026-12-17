@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proof if the operation requires one; operations on the timelock itself are always scheduled.
   Event `CallExecutedNow`, error `TimelockOperationNotImmediate`. The timelock can then stand in
   front of roles that act at once, as a `TrustlineFirewall` does.
+- `TrustlinedTimelockController`: a grace period for ready operations, see below. `getGracePeriod()`,
+  `setGracePeriod(newPeriod)` (through the timelock only), `getExpiration(id)`, `MIN_GRACE_PERIOD`, event
+  `GracePeriodChange`, error `TimelockInvalidGracePeriod`.
 
 ### Changed
 
@@ -27,10 +30,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a proof, so the timelock could call any contract. **Migration:** pass every operation the
   timelock must perform in `configs`, including the Validation Engine's admin functions kept for
   repairs, and plain transfers (selector `0x00000000`) if it sends value.
+- **Breaking:** in `TrustlinedTimelockController`, a ready operation that is not executed within the
+  grace period expires: `getOperationState` returns `Unset`, it can no longer be executed, and it can
+  be scheduled again with its full delay. Before, it stayed executable for ever. The expiration is set
+  when the operation is scheduled, so a new grace period applies only to the operations scheduled
+  afterwards. **Migration:** pass `gracePeriod` after `escapeDelay` in the constructor: at least 7
+  days, 30 days recommended.
 - **Breaking:** `TrustlinedTimelockController` is its own admin, for good. Its constructor takes
   `cancellers` (accounts that can only cancel, e.g. a multisig) in place of `admin`:
-  `(minDelay, defaultDelay, escapeDelay, proposers, executors, cancellers, configs, logic, proxy,
-  engineOwner)`. `DEFAULT_ADMIN_ROLE` can no longer be granted to another account, nor revoked
+  `(minDelay, defaultDelay, escapeDelay, gracePeriod, proposers, executors, cancellers, configs, logic,
+  proxy, engineOwner)`. `DEFAULT_ADMIN_ROLE` can no longer be granted to another account, nor revoked
   from or renounced by the timelock (`TimelockAdminRoleLocked`). Before, one operation on the
   default delay could grant it to an outside account, which could then change roles at once, for
   example remove every canceller. The timelock's settings already needed the timelock

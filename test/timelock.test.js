@@ -4,6 +4,7 @@ const { ethers } = require("hardhat");
 const DAY = 86400;
 const HOUR = 3600;
 const ESCAPE = 7 * DAY;
+const GRACE = 30 * DAY;
 
 async function increaseTime(seconds) {
   await ethers.provider.send("evm_increaseTime", [seconds]);
@@ -38,6 +39,7 @@ describe("TrustlinedTimelockController", function () {
       minDelay, // floor
       defaultDelay, // default
       ESCAPE, // no proof needed from this delay on
+      GRACE, // ready operations expire after it
       [proposer.address],
       [openExecution ? ethers.ZeroAddress : executor.address],
       [canceller.address],
@@ -147,6 +149,139 @@ describe("TrustlinedTimelockController", function () {
     expect(await target.paused()).to.equal(false);
   });
 
+  it("expires a ready operation that is not executed within the grace period", async function () {
+    const { proposer, executor, target, timelock } = await deploy({ configs: unpauseConfig });
+    const t = await target.getAddress();
+    const data = target.interface.encodeFunctionData("unpause");
+    const call = op(t, data, HOUR).slice(0, 5);
+    const id = await timelock.hashOperation(...call);
+    const schedule = async () => {
+      await (await timelock.connect(proposer).schedule(...op(t, data, HOUR))).wait();
+      return Number(await timelock.getTimestamp(id));
+    };
+    const nextBlockAt = (timestamp) => ethers.provider.send("evm_setNextBlockTimestamp", [timestamp]);
+    expect(await timelock.getGracePeriod()).to.equal(BigInt(GRACE));
+
+    // Expired: neither executed nor cancelled any more, as if it had never been scheduled
+    expect(await timelock.getExpiration(id)).to.equal(0n);
+    let ready = await schedule();
+    expect(await timelock.getExpiration(id)).to.equal(BigInt(ready + GRACE));
+    await nextBlockAt(ready + GRACE + 1);
+    await expect(timelock.connect(executor).execute(...call)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockUnexpectedOperationState"
+    );
+    expect(await timelock.getOperationState(id)).to.equal(0n); // Unset
+    expect(await timelock.isOperationPending(id)).to.equal(false);
+    expect(await timelock.getExpiration(id)).to.equal(0n);
+    await expect(timelock.connect(proposer).cancel(id)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockUnexpectedOperationState"
+    );
+
+    // It can be scheduled again, with its delay, and executed until the end of the grace period
+    ready = await schedule();
+    await expect(timelock.connect(executor).execute(...call)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockUnexpectedOperationState"
+    );
+    await nextBlockAt(ready + GRACE);
+    await (await timelock.connect(executor).execute(...call)).wait();
+    expect(await target.paused()).to.equal(false);
+
+    // An executed operation stays done
+    await increaseTime(2 * GRACE);
+    expect(await timelock.isOperationDone(id)).to.equal(true);
+  });
+
+  it("expires batches, and what waits for an expired operation", async function () {
+    const { proposer, executor, target, timelock } = await deploy({ configs: unpauseConfig });
+    const t = await target.getAddress();
+    const unpause = target.interface.encodeFunctionData("unpause");
+    const batch = [[t], [0], [unpause], ethers.ZeroHash, ethers.ZeroHash];
+    await (await timelock.connect(proposer).scheduleBatch(...batch, HOUR)).wait();
+    const batchId = await timelock.hashOperationBatch(...batch);
+
+    await increaseTime(GRACE + 2 * HOUR);
+    await expect(timelock.connect(executor).executeBatch(...batch)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockUnexpectedOperationState"
+    );
+    await (await timelock.connect(proposer).schedule(t, 0, unpause, batchId, ethers.ZeroHash, HOUR)).wait();
+    await increaseTime(HOUR);
+    await expect(timelock.connect(executor).execute(t, 0, unpause, batchId, ethers.ZeroHash)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockUnexecutedPredecessor"
+    );
+
+    // Scheduled again, the batch runs until the end of its grace period, then what waited for it
+    await (await timelock.connect(proposer).scheduleBatch(...batch, HOUR)).wait();
+    const ready = Number(await timelock.getTimestamp(batchId));
+    expect(await timelock.getExpiration(batchId)).to.equal(BigInt(ready + GRACE));
+    await increaseTime(HOUR);
+    await (await timelock.connect(executor).executeBatch(...batch)).wait();
+    await (await timelock.connect(executor).execute(t, 0, unpause, batchId, ethers.ZeroHash)).wait();
+  });
+
+  it("changes the grace period through the timelock, for the operations scheduled afterwards only", async function () {
+    const { proposer, executor, target, timelock } = await deploy({ configs: unpauseConfig });
+    const self = await timelock.getAddress();
+    const t = await target.getAddress();
+    const data = target.interface.encodeFunctionData("unpause");
+    const salt = (n) => ethers.zeroPadValue(ethers.toBeHex(n), 32);
+    const schedule = async (n) => {
+      await (await timelock.connect(proposer).schedule(...op(t, data, HOUR, salt(n)))).wait();
+      const id = await timelock.hashOperation(...op(t, data, HOUR, salt(n)).slice(0, 5));
+      return { id, ready: await timelock.getTimestamp(id) };
+    };
+    const setGracePeriod = async (period) => {
+      const call = timelock.interface.encodeFunctionData("setGracePeriod", [period]);
+      expect(await timelock.getOperationRequirements(self, call)).to.deep.equal([BigInt(2 * DAY), true]);
+      await (await timelock.connect(proposer).schedule(...op(self, call, 2 * DAY))).wait();
+      await increaseTime(2 * DAY);
+      return timelock.connect(executor).execute(...op(self, call, 2 * DAY).slice(0, 5));
+    };
+    await expect(timelock.connect(proposer).setGracePeriod(60 * DAY)).to.be.revertedWithCustomError(
+      timelock,
+      "TimelockUnauthorizedSelfCall"
+    );
+
+    // Lengthening it does not revive an expired operation
+    const expired = await schedule(1);
+    await increaseTime(HOUR + GRACE);
+    await expect(setGracePeriod(60 * DAY)).to.emit(timelock, "GracePeriodChange").withArgs(GRACE, 60 * DAY);
+    expect(await timelock.getGracePeriod()).to.equal(BigInt(60 * DAY));
+    expect(await timelock.getOperationState(expired.id)).to.equal(0n); // Unset
+
+    // Shortening it does not shorten an operation already scheduled
+    const before = await schedule(2);
+    await (await setGracePeriod(7 * DAY)).wait();
+    const after = await schedule(3);
+    expect(await timelock.getExpiration(before.id)).to.equal(before.ready + BigInt(60 * DAY));
+    expect(await timelock.getExpiration(after.id)).to.equal(after.ready + BigInt(7 * DAY));
+    await increaseTime(8 * DAY);
+    expect(await timelock.isOperationReady(before.id)).to.equal(true);
+    expect(await timelock.isOperationReady(after.id)).to.equal(false);
+
+    // Too short, it could block the timelock for good
+    await expect(setGracePeriod(7 * DAY - 1)).to.be.revertedWithCustomError(timelock, "TimelockInvalidGracePeriod");
+
+    // Huge, it means no expiration
+    await (await setGracePeriod(ethers.MaxUint256)).wait();
+    const forever = await schedule(4);
+    expect(await timelock.getExpiration(forever.id)).to.equal(ethers.MaxUint256);
+    await increaseTime(HOUR);
+    expect(await timelock.isOperationReady(forever.id)).to.equal(true);
+  });
+
+  it("refuses a grace period below the minimum at deployment", async function () {
+    const { engine, timelock } = await deploy();
+    const factory = await ethers.getContractFactory("TrustlinedTimelockController");
+    await expect(
+      factory.deploy(HOUR, DAY, ESCAPE, 7 * DAY - 1, [], [], [], [], ethers.ZeroAddress, await engine.getAddress(), ethers.ZeroAddress)
+    ).to.be.revertedWithCustomError(timelock, "TimelockInvalidGracePeriod");
+  });
+
   it("takes the longest delay of a batch and requires Trustline if any call does", async function () {
     const { proposer, engine, target, timelock } = await deploy({ configs: unpauseConfig });
     const t = await target.getAddress();
@@ -182,7 +317,7 @@ describe("TrustlinedTimelockController", function () {
     const nonce = await ethers.provider.getTransactionCount(deployer.address);
     const predicted = ethers.getCreateAddress({ from: deployer.address, nonce });
     await expect(
-      factory.deploy(HOUR, DAY, ESCAPE, [], [], [],
+      factory.deploy(HOUR, DAY, ESCAPE, GRACE, [], [], [],
         [{ target: predicted, selector: "0x12345678", delay: 0, trustlineRequired: false }],
         ethers.ZeroAddress, await engine.getAddress(), ethers.ZeroAddress)
     ).to.be.revertedWithCustomError(timelock, "TimelockSelfOperationNotConfigurable");
@@ -372,7 +507,7 @@ describe("TrustlinedTimelockController", function () {
     const [deployer] = await ethers.getSigners();
     const factory = await ethers.getContractFactory("TrustlinedTimelockController");
     await expect(
-      factory.deploy(HOUR, DAY, DAY - 1, [], [], [], [], ethers.ZeroAddress, await engine.getAddress(), deployer.address)
+      factory.deploy(HOUR, DAY, DAY - 1, GRACE, [], [], [], [], ethers.ZeroAddress, await engine.getAddress(), deployer.address)
     ).to.be.revertedWithCustomError(timelock, "TimelockInvalidEscapeDelay");
 
     const shorter = timelock.interface.encodeFunctionData("setEscapeDelay", [2 * DAY]);

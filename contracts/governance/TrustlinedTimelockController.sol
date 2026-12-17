@@ -18,7 +18,7 @@ import {Trustlined} from "../Trustlined.sol";
 ///      - `getMinDelay()` (OpenZeppelin) is the floor: no operation can be scheduled with a shorter delay.
 ///      - `getDefaultDelay()` applies to every operation on the timelock itself, including adding an operation.
 ///      - `setOperationConfig` allows one function of one target, with a delay (at least the floor) and whether a
-///        Trustline proof is required, e.g. a short delay and no proof for `unpause()` on a Validation Engine. Any
+///        Trustline proof is required, e.g. a short delay and no proof for `unpause` on a Validation Engine. Any
 ///        other operation is refused, even on the escape delay: the timelock acts only where it was set up to.
 ///      - `getEscapeDelay()` (at least the default delay, e.g. 7 days): an operation scheduled with at least this
 ///        delay needs no Trustline proof. The timelock relies on a Validation Engine it may administer itself: if
@@ -28,6 +28,10 @@ import {Trustlined} from "../Trustlined.sol";
 ///      - `executeNow` runs an operation configured with a zero delay right away, without scheduling it (when
 ///        `getMinDelay()` is zero too), so that the timelock can also stand in front of roles that act at once, as a
 ///        Trustline firewall does.
+///      - `getGracePeriod()` (at least 7 days, e.g. 30 days): a ready operation that is not executed within this time
+///        expires, so that a forgotten one cannot be executed much later. It is then as if it had never been
+///        scheduled. The expiration is set when the operation is scheduled: changing the grace period neither revives
+///        an expired operation nor shortens a scheduled one.
 /// @dev Safety rules:
 ///      - Operations on the timelock itself (roles, delays, configuration) need a Trustline proof (below the escape
 ///        delay) and at least the default delay; they cannot be configured.
@@ -37,8 +41,8 @@ import {Trustlined} from "../Trustlined.sol";
 ///      - `cancel` and `execute` never need a Trustline proof: cancelling only reduces risk, and the proof was
 ///        checked at scheduling time.
 ///      - The timelock is its own admin, for good. Its settings (`setOperationConfig`, `clearOperationConfig`,
-///        `setDefaultDelay`, `setEscapeDelay`, `updateDelay`) can only be called by the timelock itself, so only a
-///        ready operation can change them. `DEFAULT_ADMIN_ROLE` is never granted to another account and the
+///        `setDefaultDelay`, `setEscapeDelay`, `setGracePeriod`, `updateDelay`) can only be called by the timelock
+///        itself, so only a ready operation can change them. `DEFAULT_ADMIN_ROLE` is never granted to another account and the
 ///        timelock never loses it, so roles too change only through scheduled operations; the cancellers are
 ///        therefore set in the constructor.
 contract TrustlinedTimelockController is TimelockController, Trustlined {
@@ -56,12 +60,19 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         uint256 delay;
     }
 
+    /// @notice Shortest grace period: below, operations could expire before anyone executes them, including the one
+    ///         that would lengthen it.
+    uint256 public constant MIN_GRACE_PERIOD = 7 days;
+
     uint256 private _defaultDelay;
     uint256 private _escapeDelay;
+    uint256 private _gracePeriod;
+    mapping(bytes32 id => uint256) private _expirations;
     mapping(address target => mapping(bytes4 selector => StoredConfig)) private _configs;
 
     event DefaultDelayChange(uint256 oldDuration, uint256 newDuration);
     event EscapeDelayChange(uint256 oldDuration, uint256 newDuration);
+    event GracePeriodChange(uint256 oldDuration, uint256 newDuration);
     event OperationConfigChange(address indexed target, bytes4 indexed selector, uint256 delay, bool trustlineRequired);
     event OperationConfigCleared(address indexed target, bytes4 indexed selector);
     event CallExecutedNow(address indexed target, uint256 value, bytes data);
@@ -71,6 +82,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     error TimelockSelfOperationNotConfigurable();
     error TimelockDelayTooShort(uint256 delay, uint256 requiredDelay);
     error TimelockInvalidEscapeDelay(uint256 escapeDelay, uint256 defaultDelay);
+    error TimelockInvalidGracePeriod(uint256 gracePeriod, uint256 minGracePeriod);
     error TimelockAdminRoleLocked();
     error TimelockOperationNotImmediate(address target, bytes4 selector);
     error TimelockOperationNotConfigured(address target, bytes4 selector);
@@ -78,12 +90,14 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     /// @param minDelay Floor for every operation (OpenZeppelin `minDelay`).
     /// @param defaultDelay Delay of operations on the timelock itself; at least `minDelay`.
     /// @param escapeDelay From this delay on, scheduling needs no Trustline proof; at least `defaultDelay` (e.g. 7 days).
+    /// @param gracePeriod Time a ready operation can still be executed before it expires; at least `MIN_GRACE_PERIOD`
+    ///        (e.g. 30 days).
     /// @param proposers Accounts allowed to schedule (and cancel) operations; they must be able to authenticate with Trustline.
     /// @param executors Accounts allowed to execute ready operations (`address(0)` lets anyone execute).
     /// @param cancellers Accounts allowed to cancel only, besides the proposers: e.g. a multisig that can veto any
     ///        operation during its delay.
     /// @param configs The operations the timelock allows at first, each with its delay and Trustline requirement (e.g.
-    ///        the admin functions of a Validation Engine, `unpause()` among them).
+    ///        the admin functions of a Validation Engine, `unpause` among them).
     /// @param trustlineValidationEngineLogic See `Trustlined`.
     /// @param trustlineValidationEngineProxy See `Trustlined`. To share the protected contracts' engine, pass it here
     ///        and deploy the timelock from the engine admin, before the admin moves to this timelock.
@@ -92,6 +106,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         uint256 minDelay,
         uint256 defaultDelay,
         uint256 escapeDelay,
+        uint256 gracePeriod,
         address[] memory proposers,
         address[] memory executors,
         address[] memory cancellers,
@@ -112,6 +127,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         if (escapeDelay < defaultDelay) revert TimelockInvalidEscapeDelay(escapeDelay, defaultDelay);
         _escapeDelay = escapeDelay;
         emit EscapeDelayChange(0, escapeDelay);
+        _setGracePeriod(gracePeriod);
         for (uint256 i = 0; i < configs.length; ++i) {
             _setOperationConfig(configs[i].target, configs[i].selector, configs[i].delay, configs[i].trustlineRequired);
         }
@@ -127,6 +143,28 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
     /// @notice Delay from which an operation can be scheduled without a Trustline proof.
     function getEscapeDelay() public view returns (uint256) {
         return _escapeDelay;
+    }
+
+    /// @notice Time a ready operation can still be executed before it expires, for the operations scheduled from now
+    ///         on (see `getExpiration` for one already scheduled).
+    function getGracePeriod() public view returns (uint256) {
+        return _gracePeriod;
+    }
+
+    /// @notice Last timestamp at which a scheduled operation can be executed; 0 if it is not pending.
+    function getExpiration(bytes32 id) public view returns (uint256) {
+        return isOperationPending(id) ? _expirations[id] : 0;
+    }
+
+    /// @inheritdoc TimelockController
+    /// @dev An expired operation is `Unset`: it can no longer be executed, and the same operation can be scheduled
+    ///      again, with its full delay. `getTimestamp` still returns the time at which it was ready.
+    function getOperationState(bytes32 id) public view virtual override returns (OperationState) {
+        OperationState state = super.getOperationState(id);
+        if (state == OperationState.Ready && block.timestamp > _expirations[id]) {
+            return OperationState.Unset;
+        }
+        return state;
     }
 
     /// @notice Configuration of `selector` on `target`; `configured` is false when the operation is not allowed.
@@ -183,6 +221,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         if (delay < requiredDelay) revert TimelockDelayTooShort(delay, requiredDelay);
         if (trustlineRequired && delay < _escapeDelay) requireTrustline();
         super.schedule(target, value, data, predecessor, salt, delay);
+        _setExpiration(hashOperation(target, value, data, predecessor, salt));
     }
 
     /// @inheritdoc TimelockController
@@ -206,6 +245,7 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         if (delay < requiredDelay) revert TimelockDelayTooShort(delay, requiredDelay);
         if (trustlineRequired && delay < _escapeDelay) requireTrustline();
         super.scheduleBatch(targets, values, payloads, predecessor, salt, delay);
+        _setExpiration(hashOperationBatch(targets, values, payloads, predecessor, salt));
     }
 
     // ---------- Immediate execution ----------
@@ -270,6 +310,13 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         _escapeDelay = newDelay;
     }
 
+    /// @notice Sets the grace period of the operations scheduled from now on.
+    /// @dev Only through the timelock; at least `MIN_GRACE_PERIOD`.
+    function setGracePeriod(uint256 newPeriod) external {
+        _onlySelf();
+        _setGracePeriod(newPeriod);
+    }
+
     // ---------- Admin role (the timelock only, for good) ----------
 
     /// @dev Roles change through scheduled operations (`grantRole`, `revokeRole` called by the timelock). The admin
@@ -292,6 +339,19 @@ contract TrustlinedTimelockController is TimelockController, Trustlined {
         if (target == address(this)) revert TimelockSelfOperationNotConfigurable();
         _configs[target][selector] = StoredConfig({configured: true, trustlineRequired: trustlineRequired, delay: delay});
         emit OperationConfigChange(target, selector, delay, trustlineRequired);
+    }
+
+    function _setGracePeriod(uint256 newPeriod) private {
+        if (newPeriod < MIN_GRACE_PERIOD) revert TimelockInvalidGracePeriod(newPeriod, MIN_GRACE_PERIOD);
+        emit GracePeriodChange(_gracePeriod, newPeriod);
+        _gracePeriod = newPeriod;
+    }
+
+    /// @dev Saturates, so that a huge grace period means no expiration instead of blocking every operation.
+    function _setExpiration(bytes32 id) private {
+        uint256 ready = getTimestamp(id);
+        uint256 gracePeriod = _gracePeriod;
+        _expirations[id] = gracePeriod > type(uint256).max - ready ? type(uint256).max : ready + gracePeriod;
     }
 
     /// @dev Current delay of an operation; the default delay for one not allowed yet, so that adding it is an
