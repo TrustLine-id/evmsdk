@@ -51,6 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - README: from zero to a first protected call. Deploy, register the contract on the Onboarding Portal,
   get the account's client id, call the WebSDK's `validate()` right before the transaction, and what
   the revert means when there is no proof.
+- A timelock or a multisig contract must not own a `TrustlineFirewall`, whose settings would be locked:
+  the timelock replaces the firewall instead.
 
 ## [2.0.0] - 2026-12-15
 

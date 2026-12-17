@@ -12,7 +12,9 @@ import {Trustlined} from "../Trustlined.sol";
 ///      as owner/curator/allocator).
 ///
 ///      Access model:
-///      - `owner` (single address): admin only — setTarget, setOwner, setOperator, setPublicForward.
+///      - `owner` (single address): admin only — setTarget, setOwner, setOperator, setPublicForward. They need a
+///        Trustline proof for the owner, so it must be an account that can authenticate with Trustline: a timelock or
+///        a multisig contract could never call them.
 ///      - `isOperator`: addresses allowed to use the protected forward path (fallback / receive).
 ///      - `publicForward`: when true, anyone may use the protected forward path (still Trustline-gated).
 ///
@@ -46,7 +48,8 @@ contract TrustlineFirewall is Trustlined {
     /// @param _target Contract to protect; all calls are forwarded here.
     /// @param trustlineValidationEngineLogic Validation Engine logic (used if proxy is zero to deploy a new proxy).
     /// @param trustlineValidationEngineProxy Validation Engine proxy; if non-zero, used directly.
-    /// @param initialOwner Admin of the firewall, and of the Validation Engine if a new one is deployed; cannot be zero.
+    /// @param initialOwner Admin of the firewall, and of the Validation Engine if a new one is deployed; cannot be zero,
+    ///        nor a timelock or a multisig contract (see above).
     /// @param initialOperator Optional first operator; zero to skip.
     /// @param initialPublicForward Initial value for `publicForward`.
     constructor(

@@ -14,6 +14,9 @@ import {Trustlined} from "../Trustlined.sol";
 ///      their admin functions no longer call `requireTrustline()` themselves: Trustline checks the proposer when an
 ///      operation is scheduled, and the proof covers the whole `schedule` calldata (target, value, data, delay...).
 ///      Proposers are therefore accounts that can authenticate with Trustline (EOAs), not multisig contracts.
+/// @dev Not meant to own a contract whose admin functions still call `requireTrustline()`, such as a
+///      `TrustlineFirewall`: they would need a proof for the timelock itself, which cannot obtain one. The timelock
+///      replaces the firewall, with the role it holds on the target.
 /// @dev Delays:
 ///      - `getMinDelay()` (OpenZeppelin) is the floor: no operation can be scheduled with a shorter delay.
 ///      - `getDefaultDelay()` applies to every operation on the timelock itself, including adding an operation.
